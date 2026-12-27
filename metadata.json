@@ -1,0 +1,6 @@
+{
+  "name": "Zonerays",
+  "description": "Offline desktop-style 3D GLB viewer powered by Three.js 0.170.0 inside Android WebView.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

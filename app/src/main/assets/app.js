@@ -1,0 +1,1900 @@
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { TransformControls } from 'three/addons/controls/TransformControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+// Disable WebView/browser context menu & unwanted selection across the app
+document.addEventListener('contextmenu', (e) => e.preventDefault(), { capture: true });
+document.addEventListener('dragstart', (e) => e.preventDefault());
+document.addEventListener('selectstart', (e) => {
+  if (!(e.target instanceof HTMLInputElement)) e.preventDefault();
+});
+
+// ---------- DOM References ----------
+const el = {
+  fileInput: document.getElementById('glb-file-input'),
+  menuFileBtn: document.getElementById('menu-file-btn'),
+  menuFileDropdown: document.getElementById('menu-file-dropdown'),
+  menuFileGroup: document.getElementById('file-menu-group'),
+  actionImportGlb: document.getElementById('action-import-glb'),
+  actionResetMenu: document.getElementById('action-reset-camera-menu'),
+  btnResetCamera: document.getElementById('btn-reset-camera'),
+  viewportImportBtn: document.getElementById('viewport-import-btn'),
+  viewportEmpty: document.getElementById('viewport-empty'),
+  viewportWrap: document.getElementById('viewport-wrap'),
+  canvas: document.getElementById('viewport-canvas'),
+  gizmoCanvas: document.getElementById('gizmo-canvas'),
+  loadingOverlay: document.getElementById('loading-overlay'),
+  loadingText: document.getElementById('loading-text'),
+  toast: document.getElementById('toast'),
+  dropOverlay: document.getElementById('drop-overlay'),
+  toggleGrid: document.getElementById('toggle-grid'),
+  toggleTextures: document.getElementById('toggle-textures'),
+  toggleWireframe: document.getElementById('toggle-wireframe'),
+  cycleLighting: document.getElementById('cycle-lighting'),
+  lightingLabel: document.getElementById('lighting-label'),
+  toggleLeftPanel: document.getElementById('toggle-left-panel'),
+  toggleRightPanel: document.getElementById('toggle-right-panel'),
+  workspace: document.getElementById('workspace'),
+  hierarchyCount: document.getElementById('hierarchy-count'),
+  hierarchySearchWrap: document.getElementById('hierarchy-search-wrap'),
+  hierarchySearch: document.getElementById('hierarchy-search'),
+  hierarchyList: document.getElementById('hierarchy-list'),
+  tabInspector: document.getElementById('tab-inspector'),
+  tabLighting: document.getElementById('tab-lighting'),
+  inspectorPanelWrap: document.getElementById('inspector-panel-wrap'),
+  lightingPanelWrap: document.getElementById('lighting-panel-wrap'),
+  selectedTypeBadge: document.getElementById('selected-type-badge'),
+  inspectorBody: document.getElementById('inspector-body'),
+  statusDot: document.getElementById('status-dot'),
+  statusFilename: document.getElementById('status-filename'),
+  statusMetaSep: document.getElementById('status-meta-sep'),
+  statusMeta: document.getElementById('status-meta'),
+  statusFps: document.getElementById('status-fps'),
+  // Lighting UI
+  presetButtons: Array.from(document.querySelectorAll('[data-preset]')),
+  exposureSlider: document.getElementById('exposure-slider'),
+  exposureVal: document.getElementById('exposure-val'),
+  sunAzimuth: document.getElementById('sun-azimuth'),
+  sunAzimuthVal: document.getElementById('sun-azimuth-val'),
+  sunElevation: document.getElementById('sun-elevation'),
+  sunElevationVal: document.getElementById('sun-elevation-val'),
+  sunColor: document.getElementById('sun-color'),
+  sunColorHex: document.getElementById('sun-color-hex'),
+  sunIntensity: document.getElementById('sun-intensity'),
+  sunIntensityVal: document.getElementById('sun-intensity-val'),
+  hemiSkyColor: document.getElementById('hemi-sky-color'),
+  hemiSkyHex: document.getElementById('hemi-sky-hex'),
+  hemiGroundColor: document.getElementById('hemi-ground-color'),
+  hemiGroundHex: document.getElementById('hemi-ground-hex'),
+  hemiIntensity: document.getElementById('hemi-intensity'),
+  hemiIntensityVal: document.getElementById('hemi-intensity-val'),
+  plAddBtn: document.getElementById('pl-add-btn'),
+  plDeleteBtn: document.getElementById('pl-delete-btn'),
+  plList: document.getElementById('pl-list'),
+  plEditor: document.getElementById('pl-editor'),
+  plSelectedName: document.getElementById('pl-selected-name'),
+  plPosX: document.getElementById('pl-pos-x'),
+  plPosY: document.getElementById('pl-pos-y'),
+  plPosZ: document.getElementById('pl-pos-z'),
+  plColor: document.getElementById('pl-color'),
+  plColorHex: document.getElementById('pl-color-hex'),
+  plIntensity: document.getElementById('pl-intensity'),
+  plIntensityVal: document.getElementById('pl-intensity-val'),
+  plDistance: document.getElementById('pl-distance'),
+  plDistanceVal: document.getElementById('pl-distance-val'),
+  shadowToggleBtn: document.getElementById('shadow-toggle-btn'),
+  shadowResButtons: Array.from(document.querySelectorAll('[data-shadow-res]')),
+  shadowInfoRes: document.getElementById('shadow-info-res'),
+  shadowInfoArea: document.getElementById('shadow-info-area'),
+};
+
+// ---------- Three.js Scene Setup ----------
+const renderer = new THREE.WebGLRenderer({
+  canvas: el.canvas,
+  antialias: true,
+  alpha: true,
+  powerPreference: 'high-performance',
+});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+// Shadows default OFF ("default mati")
+renderer.shadowMap.enabled = false;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+const scene = new THREE.Scene();
+
+const camera = new THREE.PerspectiveCamera(45, 1, 0.05, 5000);
+const DEFAULT_CAM_POS = new THREE.Vector3(6, 4.4, 6.8);
+const DEFAULT_TARGET = new THREE.Vector3(0, 0.5, 0);
+camera.position.copy(DEFAULT_CAM_POS);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.screenSpacePanning = true;
+controls.target.copy(DEFAULT_TARGET);
+// Desktop mouse scheme: left click selects object, right drag rotates, middle drag pans, scroll zooms
+controls.mouseButtons = {
+  LEFT: null,
+  MIDDLE: THREE.MOUSE.PAN,
+  RIGHT: THREE.MOUSE.ROTATE,
+};
+// Touch fallback: 1-finger rotate, 2-finger pinch/pan
+controls.touches = {
+  ONE: THREE.TOUCH.ROTATE,
+  TWO: THREE.TOUCH.DOLLY_PAN,
+};
+controls.update();
+
+// TransformControls for moving selected PointLight with the mouse
+// Note: In Three.js 0.170.0, add transformControls.getHelper() to the scene.
+const transformControls = new TransformControls(camera, renderer.domElement);
+transformControls.setMode('translate');
+transformControls.setSize(0.72);
+transformControls.setSpace('world');
+const transformHelper = transformControls.getHelper();
+transformHelper.name = '__zonerays_transform_helper__';
+scene.add(transformHelper);
+
+let isDraggingTransform = false;
+transformControls.addEventListener('dragging-changed', (event) => {
+  isDraggingTransform = Boolean(event.value);
+  controls.enabled = !isDraggingTransform;
+});
+transformControls.addEventListener('mouseDown', () => {
+  isDraggingTransform = true;
+  controls.enabled = false;
+});
+transformControls.addEventListener('mouseUp', () => {
+  isDraggingTransform = false;
+  controls.enabled = true;
+});
+
+// Offline PBR Environment for vivid metallic/roughness GLB textures
+const pmremGenerator = new THREE.PMREMGenerator(renderer);
+const roomEnv = new RoomEnvironment();
+const envRT = pmremGenerator.fromScene(roomEnv, 0.04);
+scene.environment = envRT.texture;
+scene.environmentIntensity = 0.72;
+roomEnv.dispose();
+pmremGenerator.dispose();
+
+// ---------- Lighting Rig & Presets ----------
+const LIGHTING_PRESETS = {
+  siang: {
+    label: 'Siang',
+    exposure: 1.05,
+    envIntensity: 0.72,
+    sun: { azimuth: 42, elevation: 54, color: '#fff6e8', intensity: 2.4 },
+    hemi: { skyColor: '#dce8ff', groundColor: '#323b4a', intensity: 0.95 },
+  },
+  sore: {
+    label: 'Sore',
+    exposure: 1.12,
+    envIntensity: 0.52,
+    sun: { azimuth: 248, elevation: 18, color: '#ff9d5c', intensity: 2.75 },
+    hemi: { skyColor: '#8da7d6', groundColor: '#4a3128', intensity: 0.72 },
+  },
+  malam: {
+    label: 'Malam',
+    exposure: 0.88,
+    envIntensity: 0.24,
+    sun: { azimuth: 135, elevation: 42, color: '#9ec5ff', intensity: 0.85 },
+    hemi: { skyColor: '#324875', groundColor: '#111622', intensity: 0.45 },
+  },
+};
+const PRESET_ORDER = ['siang', 'sore', 'malam'];
+
+const lightingState = {
+  preset: 'siang',
+  exposure: 1.05,
+  sun: { azimuth: 42, elevation: 54, color: '#fff6e8', intensity: 2.4 },
+  hemi: { skyColor: '#dce8ff', groundColor: '#323b4a', intensity: 0.95 },
+  shadows: {
+    enabled: false, // Default OFF ("default mati")
+    quality: 1024,  // Rendah 512 | Sedang 1024 | Tinggi 2048
+    halfExtent: 4,
+  },
+  pointLights: [], // [{ id, name, light, marker, halo, color, intensity, distance }]
+  selectedPointLightId: null,
+  nextPointLightIndex: 1,
+};
+
+const hemiLight = new THREE.HemisphereLight(0xdce8ff, 0x323b4a, 0.95);
+scene.add(hemiLight);
+
+const sunLight = new THREE.DirectionalLight(0xfff6e8, 2.4);
+sunLight.castShadow = false;
+sunLight.shadow.mapSize.set(1024, 1024);
+sunLight.shadow.bias = -0.0004;
+sunLight.shadow.normalBias = 0.025;
+sunLight.shadow.radius = 2;
+scene.add(sunLight);
+scene.add(sunLight.target);
+
+// Container for PointLights and their clickable viewport markers
+const pointLightsGroup = new THREE.Group();
+pointLightsGroup.name = '__zonerays_point_lights__';
+scene.add(pointLightsGroup);
+
+// Shared geometries for PointLight marker spheres
+const plMarkerGeo = new THREE.SphereGeometry(0.14, 16, 12);
+const plHaloGeo = new THREE.RingGeometry(0.19, 0.24, 28);
+
+// Grid & Origin Axis Helpers + Shadow-Receiving Floor
+const gridGroup = new THREE.Group();
+gridGroup.name = '__zonerays_grid__';
+scene.add(gridGroup);
+
+let gridMajor = null;
+let gridMinor = null;
+let axisLineX = null;
+let axisLineZ = null;
+let shadowFloor = null;
+
+function rebuildGrid(size = 16) {
+  while (gridGroup.children.length > 0) {
+    const child = gridGroup.children.pop();
+    child.geometry?.dispose?.();
+    if (Array.isArray(child.material)) child.material.forEach((m) => m.dispose());
+    else child.material?.dispose?.();
+  }
+
+  const clamped = Math.max(2, size);
+  gridMajor = new THREE.GridHelper(clamped, 16, 0x3b485c, 0x252e3b);
+  gridMajor.position.y = 0;
+  gridGroup.add(gridMajor);
+
+  gridMinor = new THREE.GridHelper(clamped, 64, 0x1d2530, 0x1a212c);
+  gridMinor.position.y = -0.0005 * clamped * 0.08;
+  gridGroup.add(gridMinor);
+
+  const half = clamped / 2;
+  const xGeo = new THREE.BufferGeometry().setFromPoints([
+    new THREE.Vector3(-half, 0.001, 0),
+    new THREE.Vector3(half, 0.001, 0),
+  ]);
+  axisLineX = new THREE.Line(xGeo, new THREE.LineBasicMaterial({ color: 0xef4444, transparent: true, opacity: 0.6 }));
+  gridGroup.add(axisLineX);
+
+  const zGeo = new THREE.BufferGeometry().setFromPoints([
+    new THREE.Vector3(0, 0.001, -half),
+    new THREE.Vector3(0, 0.001, half),
+  ]);
+  axisLineZ = new THREE.Line(zGeo, new THREE.LineBasicMaterial({ color: 0x3b82f6, transparent: true, opacity: 0.6 }));
+  gridGroup.add(axisLineZ);
+
+  // Shadow-receiving floor stays independent of grid toggle so shadows remain visible
+  if (shadowFloor) {
+    scene.remove(shadowFloor);
+    shadowFloor.geometry?.dispose?.();
+    shadowFloor.material?.dispose?.();
+  }
+  const floorGeo = new THREE.PlaneGeometry(clamped * 2.5, clamped * 2.5);
+  const floorMat = new THREE.ShadowMaterial({ color: 0x000000, opacity: 0.44 });
+  shadowFloor = new THREE.Mesh(floorGeo, floorMat);
+  shadowFloor.name = '__zonerays_shadow_floor__';
+  shadowFloor.rotation.x = -Math.PI / 2;
+  shadowFloor.position.y = -0.001;
+  shadowFloor.receiveShadow = true;
+  shadowFloor.visible = lightingState.shadows.enabled;
+  scene.add(shadowFloor);
+}
+rebuildGrid(16);
+
+// Selection Highlight Box
+let selectionBox = null;
+
+// Clay material used when Tekstur toggle is turned off
+const clayMaterial = new THREE.MeshStandardMaterial({
+  color: 0xb7c2d0,
+  roughness: 0.68,
+  metalness: 0.08,
+  side: THREE.DoubleSide,
+});
+
+// ---------- App State ----------
+const state = {
+  currentFileName: '',
+  modelRoot: null,
+  modelStats: { objects: 0, meshes: 0, triangles: 0, textures: 0 },
+  modelCenter: new THREE.Vector3(0, 0.5, 0),
+  modelRadius: 2.0,
+  modelMaxDim: 3.0,
+  selectedUuid: null,
+  activeRightTab: 'inspector', // 'inspector' | 'lighting'
+  nodeMap: new Map(), // uuid -> THREE.Object3D
+  expandedUuids: new Set(),
+  originalMaterials: new Map(), // mesh.uuid -> Material | Material[]
+  texturesEnabled: true,
+  wireframeEnabled: false,
+  gridVisible: true,
+  homeCameraPos: DEFAULT_CAM_POS.clone(),
+  homeTarget: DEFAULT_TARGET.clone(),
+  searchQuery: '',
+  cameraAnim: null,
+};
+
+const gltfLoader = new GLTFLoader();
+const raycaster = new THREE.Raycaster();
+const pointerNDC = new THREE.Vector2();
+
+let toastTimer = null;
+function showToast(message, variant = 'ok') {
+  el.toast.textContent = message;
+  el.toast.className = `toast is-${variant}`;
+  el.toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    el.toast.hidden = true;
+  }, 2800);
+}
+
+// ---------- Lighting & Shadow Core ----------
+function updateSunAndShadowBounds() {
+  const center = state.modelCenter;
+  const radius = Math.max(state.modelRadius, 1.5);
+  const maxDim = Math.max(state.modelMaxDim, 2.0);
+
+  const az = THREE.MathUtils.degToRad(lightingState.sun.azimuth);
+  const elRad = THREE.MathUtils.degToRad(lightingState.sun.elevation);
+  const dist = Math.max(radius * 3.8, 10);
+
+  const x = center.x + dist * Math.cos(elRad) * Math.sin(az);
+  const y = center.y + dist * Math.sin(elRad);
+  const z = center.z + dist * Math.cos(elRad) * Math.cos(az);
+
+  sunLight.position.set(x, y, z);
+  sunLight.target.position.copy(center);
+  sunLight.target.updateMatrixWorld();
+  sunLight.color.set(lightingState.sun.color);
+  sunLight.intensity = lightingState.sun.intensity;
+
+  // Orthographic shadow frustum tightly fitted to model bounds
+  const halfExtent = Math.max(radius * 1.45, maxDim * 0.95, 1.8);
+  lightingState.shadows.halfExtent = halfExtent;
+  sunLight.shadow.camera.left = -halfExtent;
+  sunLight.shadow.camera.right = halfExtent;
+  sunLight.shadow.camera.top = halfExtent;
+  sunLight.shadow.camera.bottom = -halfExtent;
+  sunLight.shadow.camera.near = Math.max(0.1, dist - radius * 3.5);
+  sunLight.shadow.camera.far = dist + radius * 4.0 + halfExtent;
+  sunLight.shadow.camera.updateProjectionMatrix();
+
+  // Calibrated bias & normalBias scaled by texel size to eliminate acne stripes on flat boxes
+  const texelWorldSize = (halfExtent * 2) / lightingState.shadows.quality;
+  sunLight.shadow.bias = -0.0004;
+  sunLight.shadow.normalBias = Math.max(0.015, texelWorldSize * 1.4);
+  sunLight.shadow.radius = 2;
+
+  if (lightingState.shadows.enabled) {
+    renderer.shadowMap.needsUpdate = true;
+  }
+
+  const areaSize = (halfExtent * 2).toFixed(1);
+  el.shadowInfoArea.textContent = `${areaSize}×${areaSize} m`;
+}
+
+function updateHemisphereLight() {
+  hemiLight.color.set(lightingState.hemi.skyColor);
+  hemiLight.groundColor.set(lightingState.hemi.groundColor);
+  hemiLight.intensity = lightingState.hemi.intensity;
+}
+
+function refreshSceneMaterialsForLighting() {
+  scene.traverse((child) => {
+    if (!child.isMesh || !child.material) return;
+    const list = Array.isArray(child.material) ? child.material : [child.material];
+    for (const m of list) {
+      if (m) m.needsUpdate = true;
+    }
+  });
+}
+
+function applyShadowSettings(notify = false) {
+  const enabled = lightingState.shadows.enabled;
+  const res = lightingState.shadows.quality;
+
+  renderer.shadowMap.enabled = enabled;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  sunLight.castShadow = enabled;
+
+  if (sunLight.shadow.mapSize.x !== res || sunLight.shadow.mapSize.y !== res) {
+    sunLight.shadow.map?.dispose();
+    sunLight.shadow.map = null;
+    sunLight.shadow.mapSize.set(res, res);
+  }
+
+  if (shadowFloor) {
+    shadowFloor.visible = enabled;
+  }
+
+  updateSunAndShadowBounds();
+  refreshSceneMaterialsForLighting();
+  renderer.shadowMap.needsUpdate = true;
+
+  // Sync UI
+  el.shadowToggleBtn.textContent = enabled ? 'NYALA' : 'MATI';
+  el.shadowToggleBtn.classList.toggle('is-on', enabled);
+  el.shadowToggleBtn.setAttribute('aria-pressed', String(enabled));
+  el.shadowInfoRes.textContent = `${res}×${res}`;
+  el.shadowResButtons.forEach((btn) => {
+    const btnRes = Number(btn.dataset.shadowRes);
+    btn.classList.toggle('is-active', btnRes === res);
+  });
+
+  if (notify) {
+    showToast(enabled ? `Bayangan aktif (${res}px)` : 'Bayangan dimatikan', 'ok');
+  }
+}
+
+function syncLightingUi() {
+  el.exposureSlider.value = String(lightingState.exposure);
+  el.exposureVal.textContent = lightingState.exposure.toFixed(2);
+
+  el.sunAzimuth.value = String(lightingState.sun.azimuth);
+  el.sunAzimuthVal.textContent = `${Math.round(lightingState.sun.azimuth)}°`;
+
+  el.sunElevation.value = String(lightingState.sun.elevation);
+  el.sunElevationVal.textContent = `${Math.round(lightingState.sun.elevation)}°`;
+
+  el.sunColor.value = lightingState.sun.color;
+  el.sunColorHex.textContent = lightingState.sun.color.toUpperCase();
+
+  el.sunIntensity.value = String(lightingState.sun.intensity);
+  el.sunIntensityVal.textContent = lightingState.sun.intensity.toFixed(2);
+
+  el.hemiSkyColor.value = lightingState.hemi.skyColor;
+  el.hemiSkyHex.textContent = lightingState.hemi.skyColor.toUpperCase();
+
+  el.hemiGroundColor.value = lightingState.hemi.groundColor;
+  el.hemiGroundHex.textContent = lightingState.hemi.groundColor.toUpperCase();
+
+  el.hemiIntensity.value = String(lightingState.hemi.intensity);
+  el.hemiIntensityVal.textContent = lightingState.hemi.intensity.toFixed(2);
+
+  el.presetButtons.forEach((btn) => {
+    btn.classList.toggle('is-active', btn.dataset.preset === lightingState.preset);
+  });
+
+  const activePreset = LIGHTING_PRESETS[lightingState.preset];
+  if (activePreset) {
+    el.lightingLabel.textContent = activePreset.label;
+    el.viewportWrap.classList.remove('mood-siang', 'mood-sore', 'mood-malam');
+    el.viewportWrap.classList.add(`mood-${lightingState.preset}`);
+  }
+}
+
+function applyPreset(presetKey, notify = false) {
+  const preset = LIGHTING_PRESETS[presetKey];
+  if (!preset) return;
+
+  lightingState.preset = presetKey;
+  lightingState.exposure = preset.exposure;
+  lightingState.sun = { ...preset.sun };
+  lightingState.hemi = { ...preset.hemi };
+
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = lightingState.exposure;
+  scene.environmentIntensity = preset.envIntensity;
+
+  updateSunAndShadowBounds();
+  updateHemisphereLight();
+  syncLightingUi();
+
+  if (notify) {
+    showToast(`Preset pencahayaan: ${preset.label}`, 'ok');
+  }
+}
+
+// ---------- PointLight Management + TransformControls ----------
+function getSelectedPointLight() {
+  return lightingState.pointLights.find((p) => p.id === lightingState.selectedPointLightId) || null;
+}
+
+function syncTransformAttachment() {
+  const sel = getSelectedPointLight();
+  const shouldAttach = sel && state.activeRightTab === 'lighting';
+
+  for (const item of lightingState.pointLights) {
+    const isSel = sel && item.id === sel.id;
+    item.halo.visible = Boolean(isSel);
+    item.marker.material.opacity = isSel ? 1.0 : 0.78;
+    const baseScale = Math.max(0.45, Math.min(2.5, state.modelMaxDim * 0.28));
+    item.marker.scale.setScalar(isSel ? baseScale * 1.15 : baseScale);
+  }
+
+  if (shouldAttach) {
+    transformControls.attach(sel.light);
+    transformHelper.visible = true;
+  } else {
+    transformControls.detach();
+    transformHelper.visible = false;
+  }
+}
+
+function updateSelectedPointLightPosUi() {
+  const sel = getSelectedPointLight();
+  if (!sel) return;
+  el.plPosX.textContent = sel.light.position.x.toFixed(2);
+  el.plPosY.textContent = sel.light.position.y.toFixed(2);
+  el.plPosZ.textContent = sel.light.position.z.toFixed(2);
+}
+
+transformControls.addEventListener('objectChange', () => {
+  updateSelectedPointLightPosUi();
+});
+
+function renderPointLightUi() {
+  el.plList.replaceChildren();
+  const sel = getSelectedPointLight();
+  el.plDeleteBtn.disabled = !sel;
+
+  if (lightingState.pointLights.length === 0) {
+    const empty = document.createElement('p');
+    empty.className = 'hint-micro';
+    empty.textContent = 'Belum ada PointLight. Klik Tambah Lampu untuk menambahkan sumber cahaya titik.';
+    el.plList.appendChild(empty);
+    el.plEditor.hidden = true;
+    syncTransformAttachment();
+    return;
+  }
+
+  for (const item of lightingState.pointLights) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'pl-item';
+    if (sel && sel.id === item.id) btn.classList.add('is-selected');
+
+    const dot = document.createElement('span');
+    dot.className = 'pl-dot';
+    dot.style.background = item.color;
+
+    const name = document.createElement('span');
+    name.className = 'pl-item-name';
+    name.textContent = item.name;
+
+    const meta = document.createElement('span');
+    meta.className = 'pl-item-meta';
+    meta.textContent = `${item.intensity.toFixed(1)} | ${item.distance === 0 ? '∞' : `${item.distance.toFixed(0)}m`}`;
+
+    btn.append(dot, name, meta);
+    btn.addEventListener('click', () => selectPointLight(item.id));
+    el.plList.appendChild(btn);
+  }
+
+  if (sel) {
+    el.plEditor.hidden = false;
+    el.plSelectedName.textContent = sel.name;
+    el.plColor.value = sel.color;
+    el.plColorHex.textContent = sel.color.toUpperCase();
+    el.plIntensity.value = String(sel.intensity);
+    el.plIntensityVal.textContent = sel.intensity.toFixed(1);
+    el.plDistance.value = String(sel.distance);
+    el.plDistanceVal.textContent = sel.distance === 0 ? '∞' : `${sel.distance.toFixed(1)} m`;
+    updateSelectedPointLightPosUi();
+  } else {
+    el.plEditor.hidden = true;
+  }
+
+  syncTransformAttachment();
+}
+
+function addPointLight() {
+  const index = lightingState.nextPointLightIndex++;
+  const id = `pl-${index}-${Date.now()}`;
+  const defaultColors = ['#38bdf8', '#fbbf24', '#fb7185', '#4ade80', '#c084fc'];
+  const color = defaultColors[(index - 1) % defaultColors.length];
+  const spread = Math.max(1.4, state.modelRadius * 0.9);
+  const angle = (index - 1) * 1.45;
+  const x = state.modelCenter.x + Math.cos(angle) * spread;
+  const y = state.modelCenter.y + Math.max(0.8, state.modelMaxDim * 0.48);
+  const z = state.modelCenter.z + Math.sin(angle) * spread;
+  const defaultDistance = Math.max(12, Math.round(state.modelMaxDim * 5));
+  const defaultIntensity = 8.0;
+
+  // decay = 1 yields predictable illumination across imported models of varying scales
+  const light = new THREE.PointLight(color, defaultIntensity, defaultDistance, 1);
+  light.name = `PointLight ${index}`;
+  light.castShadow = false;
+  light.position.set(x, y, z);
+
+  const markerMat = new THREE.MeshBasicMaterial({
+    color,
+    transparent: true,
+    opacity: 0.95,
+    depthTest: true,
+  });
+  const marker = new THREE.Mesh(plMarkerGeo, markerMat);
+  marker.userData.pointLightId = id;
+  light.add(marker);
+
+  const haloMat = new THREE.MeshBasicMaterial({
+    color: 0xffffff,
+    side: THREE.DoubleSide,
+    transparent: true,
+    opacity: 0.85,
+  });
+  const halo = new THREE.Mesh(plHaloGeo, haloMat);
+  halo.visible = false;
+  marker.add(halo);
+
+  pointLightsGroup.add(light);
+
+  const entry = {
+    id,
+    name: `PointLight ${index}`,
+    light,
+    marker,
+    halo,
+    color,
+    intensity: defaultIntensity,
+    distance: defaultDistance,
+  };
+  lightingState.pointLights.push(entry);
+  lightingState.selectedPointLightId = id;
+
+  // Ensure slider range comfortably fits larger models
+  if (defaultDistance > Number(el.plDistance.max)) {
+    el.plDistance.max = String(Math.ceil(defaultDistance * 1.5));
+  }
+
+  refreshSceneMaterialsForLighting();
+  setRightTab('lighting');
+  renderPointLightUi();
+  showToast(`${entry.name} ditambahkan`, 'ok');
+}
+
+function selectPointLight(id) {
+  lightingState.selectedPointLightId = id;
+  renderPointLightUi();
+}
+
+function deleteSelectedPointLight() {
+  const sel = getSelectedPointLight();
+  if (!sel) return;
+
+  transformControls.detach();
+  pointLightsGroup.remove(sel.light);
+  sel.marker.material?.dispose?.();
+  sel.halo.material?.dispose?.();
+  sel.light.dispose?.();
+
+  lightingState.pointLights = lightingState.pointLights.filter((p) => p.id !== sel.id);
+  lightingState.selectedPointLightId =
+    lightingState.pointLights.length > 0
+      ? lightingState.pointLights[lightingState.pointLights.length - 1].id
+      : null;
+
+  refreshSceneMaterialsForLighting();
+  renderPointLightUi();
+  showToast(`${sel.name} dihapus`, 'ok');
+}
+
+function setRightTab(tabName) {
+  state.activeRightTab = tabName === 'lighting' ? 'lighting' : 'inspector';
+  const isLighting = state.activeRightTab === 'lighting';
+
+  el.tabInspector.classList.toggle('is-active', !isLighting);
+  el.tabInspector.setAttribute('aria-selected', String(!isLighting));
+  el.tabLighting.classList.toggle('is-active', isLighting);
+  el.tabLighting.setAttribute('aria-selected', String(isLighting));
+
+  el.inspectorPanelWrap.hidden = isLighting;
+  el.lightingPanelWrap.hidden = !isLighting;
+
+  syncTransformAttachment();
+}
+
+// Initialize default preset (Siang) and shadows (MATI)
+applyPreset('siang', false);
+applyShadowSettings(false);
+renderPointLightUi();
+
+// ---------- Resize Handling ----------
+function handleResize() {
+  const rect = el.viewportWrap.getBoundingClientRect();
+  const w = Math.max(1, Math.floor(rect.width));
+  const h = Math.max(1, Math.floor(rect.height));
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+}
+const resizeObserver = new ResizeObserver(handleResize);
+resizeObserver.observe(el.viewportWrap);
+window.addEventListener('resize', handleResize);
+handleResize();
+
+// ---------- Formatting Helpers ----------
+function fmtNum(v, decimals = 3) {
+  if (!Number.isFinite(v)) return '0.000';
+  const cleaned = Math.abs(v) < 0.00005 ? 0 : v;
+  return cleaned.toFixed(decimals);
+}
+
+function fmtInt(n) {
+  return Math.round(n).toLocaleString('id-ID');
+}
+
+function fmtCompactInt(n) {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(n);
+}
+
+function getObjectDisplayName(obj) {
+  if (obj.name && obj.name.trim().length > 0) return obj.name.trim();
+  return `${getObjectTypeLabel(obj)}`;
+}
+
+function getObjectTypeLabel(obj) {
+  if (obj.isSkinnedMesh) return 'SkinnedMesh';
+  if (obj.isInstancedMesh) return 'InstancedMesh';
+  if (obj.isMesh) return 'Mesh';
+  if (obj.isLight) return 'Light';
+  if (obj.isCamera) return 'Camera';
+  if (obj.isBone) return 'Bone';
+  if (obj.isGroup) return 'Group';
+  if (obj.isScene) return 'Scene';
+  return 'Object3D';
+}
+
+function getMeshTriangles(mesh) {
+  const geo = mesh?.geometry;
+  if (!geo) return 0;
+  const count = geo.index ? geo.index.count : (geo.attributes?.position?.count || 0);
+  const multiplier = mesh.isInstancedMesh ? mesh.count : 1;
+  return Math.floor(count / 3) * multiplier;
+}
+
+function getMeshVertices(mesh) {
+  const geo = mesh?.geometry;
+  if (!geo?.attributes?.position) return 0;
+  const multiplier = mesh.isInstancedMesh ? mesh.count : 1;
+  return geo.attributes.position.count * multiplier;
+}
+
+function getSubtreeStats(obj) {
+  let triangles = 0;
+  let vertices = 0;
+  let meshCount = 0;
+  obj.traverse((child) => {
+    if (child.isMesh) {
+      meshCount += 1;
+      triangles += getMeshTriangles(child);
+      vertices += getMeshVertices(child);
+    }
+  });
+  return { triangles, vertices, meshCount };
+}
+
+function collectTextureInfo(material) {
+  const slots = [
+    ['map', 'Base Color'],
+    ['normalMap', 'Normal'],
+    ['roughnessMap', 'Roughness'],
+    ['metalnessMap', 'Metalness'],
+    ['emissiveMap', 'Emissive'],
+    ['aoMap', 'AO'],
+    ['alphaMap', 'Alpha'],
+    ['bumpMap', 'Bump'],
+  ];
+  const found = [];
+  for (const [prop, label] of slots) {
+    const tex = material?.[prop];
+    if (tex && tex.isTexture) {
+      const img = tex.image;
+      const dim = img && img.width && img.height ? ` ${img.width}x${img.height}` : '';
+      found.push(`${label}${dim}`);
+    }
+  }
+  return found;
+}
+
+// ---------- Material & Texture Controls ----------
+function applyMaterialFlags() {
+  if (!state.modelRoot) return;
+  clayMaterial.wireframe = state.wireframeEnabled;
+
+  state.modelRoot.traverse((child) => {
+    if (!child.isMesh) return;
+    const orig = state.originalMaterials.get(child.uuid);
+    if (!orig) return;
+
+    if (state.texturesEnabled) {
+      child.material = orig;
+      const list = Array.isArray(orig) ? orig : [orig];
+      for (const m of list) {
+        if (m) {
+          m.wireframe = state.wireframeEnabled;
+          m.needsUpdate = true;
+        }
+      }
+    } else {
+      child.material = clayMaterial;
+    }
+  });
+}
+
+function enhanceTextures(material, maxAniso) {
+  const texProps = ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'emissiveMap', 'aoMap', 'alphaMap', 'bumpMap'];
+  const uniqueSet = new Set();
+  for (const prop of texProps) {
+    const tex = material?.[prop];
+    if (tex && tex.isTexture) {
+      tex.anisotropy = Math.min(8, maxAniso);
+      if (prop === 'map' || prop === 'emissiveMap') {
+        tex.colorSpace = THREE.SRGBColorSpace;
+      }
+      tex.needsUpdate = true;
+      uniqueSet.add(tex.uuid);
+    }
+  }
+  return uniqueSet;
+}
+
+// ---------- Cleanup / Dispose ----------
+function disposeObjectResources(root) {
+  const geometries = new Set();
+  const materials = new Set();
+  const textures = new Set();
+
+  root.traverse((child) => {
+    if (child.geometry) geometries.add(child.geometry);
+    const matRef = state.originalMaterials.get(child.uuid) || child.material;
+    if (matRef) {
+      const list = Array.isArray(matRef) ? matRef : [matRef];
+      for (const m of list) {
+        if (m && m !== clayMaterial) materials.add(m);
+      }
+    }
+  });
+
+  for (const mat of materials) {
+    for (const value of Object.values(mat)) {
+      if (value && value.isTexture) textures.add(value);
+    }
+    mat.dispose?.();
+  }
+  for (const tex of textures) tex.dispose?.();
+  for (const geo of geometries) geo.dispose?.();
+}
+
+function clearSelectionBox() {
+  if (selectionBox) {
+    scene.remove(selectionBox);
+    selectionBox.geometry?.dispose?.();
+    selectionBox.material?.dispose?.();
+    selectionBox = null;
+  }
+}
+
+function updateSelectionBox(targetObj) {
+  clearSelectionBox();
+  if (!targetObj) return;
+  const box = new THREE.Box3().setFromObject(targetObj);
+  if (box.isEmpty()) return;
+  selectionBox = new THREE.Box3Helper(box, 0x22d3ee);
+  selectionBox.material.transparent = true;
+  selectionBox.material.opacity = 0.85;
+  scene.add(selectionBox);
+}
+
+// ---------- Camera Framing & Animation ----------
+function frameObject(obj, animate = false) {
+  const box = new THREE.Box3().setFromObject(obj);
+  if (box.isEmpty()) return;
+
+  const size = box.getSize(new THREE.Vector3());
+  const center = box.getCenter(new THREE.Vector3());
+  const maxDim = Math.max(size.x, size.y, size.z, 0.1);
+  const sphere = box.getBoundingSphere(new THREE.Sphere());
+  const radius = Math.max(sphere.radius, 0.05);
+
+  // Store model metrics so shadows & PointLights adapt to model size
+  state.modelCenter.copy(center);
+  state.modelRadius = radius;
+  state.modelMaxDim = maxDim;
+
+  const fovRad = THREE.MathUtils.degToRad(camera.fov);
+  const fitHeightDist = radius / Math.sin(fovRad / 2);
+  const fitWidthDist = fitHeightDist / Math.max(camera.aspect, 0.5);
+  const distance = Math.max(fitHeightDist, fitWidthDist) * 1.18;
+
+  const dir = new THREE.Vector3(0.85, 0.58, 1.0).normalize();
+  const targetPos = center.clone().addScaledVector(dir, distance);
+
+  // Adaptive clipping & controls range
+  camera.near = Math.max(0.001, maxDim / 500);
+  camera.far = Math.max(500, distance * 25);
+  camera.updateProjectionMatrix();
+
+  controls.minDistance = Math.max(0.05, maxDim * 0.08);
+  controls.maxDistance = Math.max(50, distance * 10);
+
+  state.homeCameraPos.copy(targetPos);
+  state.homeTarget.copy(center);
+
+  // Scale grid & shadow receiving floor gracefully around the model footprint
+  const footprint = Math.max(size.x, size.z, maxDim * 0.8);
+  const gridSize = Math.max(4, Math.ceil((footprint * 2.6) / 2) * 2);
+  rebuildGrid(gridSize);
+  gridGroup.visible = state.gridVisible;
+
+  // Refit directional sun & shadow map area to the loaded model
+  updateSunAndShadowBounds();
+  syncTransformAttachment();
+
+  if (animate) {
+    startCameraAnim(targetPos, center);
+  } else {
+    state.cameraAnim = null;
+    camera.position.copy(targetPos);
+    controls.target.copy(center);
+    controls.update();
+  }
+}
+
+function startCameraAnim(toPos, toTarget, durationMs = 360) {
+  state.cameraAnim = {
+    startTime: performance.now(),
+    duration: durationMs,
+    fromPos: camera.position.clone(),
+    toPos: toPos.clone(),
+    fromTarget: controls.target.clone(),
+    toTarget: toTarget.clone(),
+  };
+}
+
+function resetCamera() {
+  startCameraAnim(state.homeCameraPos, state.homeTarget, 340);
+  showToast('Kamera direset', 'ok');
+}
+
+// ---------- Load GLB ----------
+function setLoading(active, text = 'Memuat model...') {
+  el.loadingOverlay.hidden = !active;
+  el.loadingText.textContent = text;
+  if (active) {
+    el.statusDot.className = 'status-dot is-loading';
+  } else {
+    el.statusDot.className = state.modelRoot ? 'status-dot is-loaded' : 'status-dot';
+  }
+}
+
+function loadGlbFile(file) {
+  if (!file) return;
+  const lower = (file.name || '').toLowerCase();
+  if (!lower.endsWith('.glb') && !lower.endsWith('.gltf')) {
+    showToast('Pilih file berformat .glb atau .gltf', 'error');
+    return;
+  }
+
+  setLoading(true, `Memuat ${file.name}...`);
+
+  const reader = new FileReader();
+  reader.onerror = () => {
+    setLoading(false);
+    showToast('Gagal membaca file dari perangkat', 'error');
+  };
+
+  reader.onload = (ev) => {
+    const buffer = ev.target?.result;
+    if (!(buffer instanceof ArrayBuffer)) {
+      setLoading(false);
+      showToast('Data file tidak valid', 'error');
+      return;
+    }
+
+    gltfLoader.parse(
+      buffer,
+      '',
+      (gltf) => {
+        try {
+          applyLoadedModel(gltf, file.name);
+        } catch (err) {
+          console.error(err);
+          showToast('Gagal memproses model 3D', 'error');
+        } finally {
+          setLoading(false);
+        }
+      },
+      (err) => {
+        console.error(err);
+        setLoading(false);
+        showToast('Format GLB tidak valid atau rusak', 'error');
+      }
+    );
+  };
+
+  reader.readAsArrayBuffer(file);
+}
+
+function applyLoadedModel(gltf, fileName) {
+  // Dispose previous model
+  if (state.modelRoot) {
+    clearSelectionBox();
+    scene.remove(state.modelRoot);
+    disposeObjectResources(state.modelRoot);
+    state.modelRoot = null;
+  }
+  state.originalMaterials.clear();
+  state.nodeMap.clear();
+  state.expandedUuids.clear();
+  state.selectedUuid = null;
+
+  const root = gltf.scene || gltf.scenes?.[0];
+  if (!root) {
+    showToast('Model tidak berisi scene 3D', 'error');
+    return;
+  }
+  if (!root.name) {
+    root.name = fileName.replace(/\.(glb|gltf)$/i, '') || 'Root';
+  }
+
+  // Wrap inside a clean container so centering doesn't overwrite original child transforms
+  const wrapper = new THREE.Group();
+  wrapper.name = root.name;
+  wrapper.add(root);
+  scene.add(wrapper);
+
+  // Measure and center horizontally at (0, 0), resting base on grid plane Y = 0
+  wrapper.updateMatrixWorld(true);
+  const rawBox = new THREE.Box3().setFromObject(wrapper);
+  if (!rawBox.isEmpty()) {
+    const center = rawBox.getCenter(new THREE.Vector3());
+    root.position.x -= center.x;
+    root.position.z -= center.z;
+    root.position.y -= rawBox.min.y;
+  }
+  wrapper.updateMatrixWorld(true);
+
+  const maxAniso = renderer.capabilities.getMaxAnisotropy();
+  const textureUuids = new Set();
+  let totalObjects = 0;
+  let totalMeshes = 0;
+  let totalTris = 0;
+
+  root.traverse((child) => {
+    totalObjects += 1;
+    state.nodeMap.set(child.uuid, child);
+
+    if (child.isMesh) {
+      totalMeshes += 1;
+      totalTris += getMeshTriangles(child);
+      child.castShadow = true;
+      child.receiveShadow = true;
+
+      if (child.material) {
+        state.originalMaterials.set(child.uuid, child.material);
+        const list = Array.isArray(child.material) ? child.material : [child.material];
+        for (const m of list) {
+          // Use FrontSide shadow casting on DoubleSide materials to reduce self-shadow stripes
+          if (m && m.side === THREE.DoubleSide) {
+            m.shadowSide = THREE.FrontSide;
+          }
+          const found = enhanceTextures(m, maxAniso);
+          found.forEach((id) => textureUuids.add(id));
+        }
+      }
+    }
+  });
+
+  // Auto-expand root and first level for immediate scannability
+  state.expandedUuids.add(root.uuid);
+  for (const c of root.children) {
+    if (c.children.length > 0) state.expandedUuids.add(c.uuid);
+  }
+
+  state.modelRoot = wrapper;
+  state.currentFileName = fileName;
+  state.modelStats = {
+    objects: totalObjects,
+    meshes: totalMeshes,
+    triangles: totalTris,
+    textures: textureUuids.size,
+  };
+
+  applyMaterialFlags();
+  frameObject(wrapper, false);
+  if (lightingState.shadows.enabled) {
+    renderer.shadowMap.needsUpdate = true;
+  }
+
+  // Update UI
+  el.viewportEmpty.hidden = true;
+  el.hierarchySearchWrap.hidden = totalObjects < 6;
+  el.hierarchySearch.value = '';
+  state.searchQuery = '';
+  el.statusFilename.textContent = fileName;
+  el.statusFilename.title = fileName;
+  el.statusDot.className = 'status-dot is-loaded';
+  el.statusMetaSep.hidden = false;
+  el.statusMeta.hidden = false;
+  el.statusMeta.textContent = `${totalMeshes} mesh • ${fmtCompactInt(totalTris)} tris • ${textureUuids.size} tekstur`;
+  el.hierarchyCount.textContent = String(totalObjects);
+
+  renderHierarchy();
+  renderInspector(null);
+
+  showToast(`Model dimuat: ${fileName}`, 'ok');
+}
+
+// ---------- Hierarchy Panel ----------
+function createNodeIconSvg(obj) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('aria-hidden', 'true');
+  let typeClass = 'type-group';
+  let markup = '<path d="M2.5 5l5.5-3 5.5 3v6L8 14l-5.5-3V5z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>';
+
+  if (obj.isMesh) {
+    typeClass = 'type-mesh';
+    markup = '<path d="M8 1.8l6 3.2v6L8 14.2 2 11V5l6-3.2z" fill="currentColor" fill-opacity="0.2" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M2 5l6 3.2L14 5M8 8.2v6" fill="none" stroke="currentColor" stroke-width="1.1"/>';
+  } else if (obj.isLight) {
+    typeClass = 'type-light';
+    markup = '<circle cx="8" cy="8" r="3" fill="currentColor" fill-opacity="0.3" stroke="currentColor" stroke-width="1.3"/><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>';
+  } else if (obj.isCamera) {
+    typeClass = 'type-camera';
+    markup = '<rect x="1.8" y="4.5" width="8.5" height="7" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M10.3 7l4-2v6l-4-2z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>';
+  }
+
+  svg.classList.add('tree-icon', typeClass);
+  svg.innerHTML = markup;
+  return svg;
+}
+
+function renderHierarchy() {
+  el.hierarchyList.replaceChildren();
+
+  if (!state.modelRoot || state.modelRoot.children.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-state';
+    empty.innerHTML = `
+      <svg class="empty-icon" viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+        <path d="M12 12l8-4.5M12 12v9M12 12L4 7.5" fill="none" stroke="currentColor" stroke-width="1.3" opacity="0.6" />
+      </svg>
+      <p class="empty-title">Belum ada model</p>
+      <p class="empty-sub">Import file .GLB lewat menu File &gt; Import GLB</p>
+    `;
+    el.hierarchyList.appendChild(empty);
+    return;
+  }
+
+  const root = state.modelRoot.children[0];
+  const query = state.searchQuery.trim().toLowerCase();
+  const frag = document.createDocumentFragment();
+
+  const matchesQuery = (obj) => {
+    if (!query) return true;
+    if (getObjectDisplayName(obj).toLowerCase().includes(query)) return true;
+    return obj.children.some(matchesQuery);
+  };
+
+  function appendNode(obj, depth) {
+    if (!matchesQuery(obj)) return;
+
+    const row = document.createElement('div');
+    row.className = 'tree-row';
+    if (obj.uuid === state.selectedUuid) row.classList.add('is-selected');
+    row.style.paddingLeft = `${6 + depth * 12}px`;
+    row.dataset.uuid = obj.uuid;
+    row.setAttribute('role', 'treeitem');
+    row.setAttribute('aria-selected', String(obj.uuid === state.selectedUuid));
+
+    const hasChildren = obj.children && obj.children.length > 0;
+    const isExpanded = Boolean(query) || state.expandedUuids.has(obj.uuid);
+
+    const caret = document.createElement('button');
+    caret.type = 'button';
+    caret.className = 'tree-caret';
+    if (!hasChildren) {
+      caret.classList.add('is-spacer');
+    } else if (isExpanded) {
+      caret.classList.add('is-expanded');
+    }
+    caret.innerHTML = '<svg viewBox="0 0 12 12"><path d="M4 2l4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    caret.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (state.expandedUuids.has(obj.uuid)) state.expandedUuids.delete(obj.uuid);
+      else state.expandedUuids.add(obj.uuid);
+      renderHierarchy();
+    });
+    row.appendChild(caret);
+
+    row.appendChild(createNodeIconSvg(obj));
+
+    const label = document.createElement('span');
+    label.className = 'tree-label';
+    label.textContent = getObjectDisplayName(obj);
+    row.appendChild(label);
+
+    if (obj.isMesh) {
+      const tris = document.createElement('span');
+      tris.className = 'tree-tris';
+      tris.textContent = fmtCompactInt(getMeshTriangles(obj));
+      row.appendChild(tris);
+    }
+
+    row.addEventListener('click', () => {
+      selectObject(obj.uuid);
+      setRightTab('inspector');
+    });
+    frag.appendChild(row);
+
+    if (hasChildren && isExpanded) {
+      for (const child of obj.children) {
+        appendNode(child, depth + 1);
+      }
+    }
+  }
+
+  appendNode(root, 0);
+  el.hierarchyList.appendChild(frag);
+}
+
+// ---------- Inspector Panel ----------
+function makeVec3Row(labelText, x, y, z, decimals = 3) {
+  const row = document.createElement('div');
+  row.className = 'vec3-row';
+
+  const lbl = document.createElement('span');
+  lbl.className = 'vec3-label';
+  lbl.textContent = labelText;
+  row.appendChild(lbl);
+
+  const grid = document.createElement('div');
+  grid.className = 'vec3-grid';
+
+  for (const [axis, val] of [['x', x], ['y', y], ['z', z]]) {
+    const pill = document.createElement('div');
+    pill.className = 'axis-pill';
+
+    const k = document.createElement('span');
+    k.className = `axis-key ${axis}`;
+    k.textContent = axis.toUpperCase();
+
+    const v = document.createElement('span');
+    v.className = 'axis-val';
+    v.textContent = fmtNum(val, decimals);
+
+    pill.append(k, v);
+    grid.appendChild(pill);
+  }
+
+  row.appendChild(grid);
+  return row;
+}
+
+function makeKvRow(labelText, valueText, highlight = false) {
+  const row = document.createElement('div');
+  row.className = 'kv-row';
+
+  const l = document.createElement('span');
+  l.className = 'kv-label';
+  l.textContent = labelText;
+
+  const v = document.createElement('span');
+  v.className = highlight ? 'kv-value is-highlight' : 'kv-value';
+  v.textContent = valueText;
+
+  row.append(l, v);
+  return row;
+}
+
+function makeCard(titleText) {
+  const card = document.createElement('div');
+  card.className = 'inspector-card';
+
+  const head = document.createElement('div');
+  head.className = 'inspector-card-title';
+  head.textContent = titleText;
+
+  const body = document.createElement('div');
+  body.className = 'inspector-card-body';
+
+  card.append(head, body);
+  return { card, body };
+}
+
+function renderInspector(obj) {
+  el.inspectorBody.replaceChildren();
+
+  if (!obj) {
+    el.selectedTypeBadge.hidden = true;
+    if (!state.modelRoot) {
+      el.inspectorBody.innerHTML = `
+        <div class="empty-state">
+          <svg class="empty-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.4" />
+            <line x1="12" y1="8" x2="12" y2="8.01" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+            <line x1="12" y1="11.5" x2="12" y2="16" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+          </svg>
+          <p class="empty-title">Tidak ada objek dipilih</p>
+          <p class="empty-sub">Klik objek di viewport atau daftar hierarki untuk melihat detailnya</p>
+        </div>
+      `;
+      return;
+    }
+
+    const summary = makeCard('RINGKASAN MODEL');
+    summary.body.append(
+      makeKvRow('Objek', fmtInt(state.modelStats.objects)),
+      makeKvRow('Mesh', fmtInt(state.modelStats.meshes)),
+      makeKvRow('Total Segitiga', fmtInt(state.modelStats.triangles), true),
+      makeKvRow('Tekstur Unik', fmtInt(state.modelStats.textures))
+    );
+    el.inspectorBody.appendChild(summary.card);
+
+    const tip = document.createElement('p');
+    tip.className = 'empty-sub';
+    tip.style.textAlign = 'center';
+    tip.style.maxWidth = 'none';
+    tip.style.padding = '8px 6px';
+    tip.textContent = 'Klik kiri objek pada viewport atau pilih dari Hierarki.';
+    el.inspectorBody.appendChild(tip);
+    return;
+  }
+
+  const typeLabel = getObjectTypeLabel(obj);
+  el.selectedTypeBadge.textContent = typeLabel;
+  el.selectedTypeBadge.hidden = false;
+
+  const idCard = makeCard('OBJEK');
+  const nameEl = document.createElement('div');
+  nameEl.className = 'obj-name-value';
+  nameEl.textContent = getObjectDisplayName(obj);
+  idCard.body.appendChild(nameEl);
+
+  const chain = [];
+  let p = obj.parent;
+  while (p && p !== state.modelRoot && p !== scene) {
+    chain.unshift(getObjectDisplayName(p));
+    p = p.parent;
+  }
+  if (chain.length > 0) {
+    const pathEl = document.createElement('div');
+    pathEl.className = 'obj-path-value';
+    pathEl.textContent = chain.join(' / ');
+    idCard.body.appendChild(pathEl);
+  }
+  el.inspectorBody.appendChild(idCard.card);
+
+  obj.updateWorldMatrix(true, false);
+  const worldPos = new THREE.Vector3();
+  obj.getWorldPosition(worldPos);
+  const rx = THREE.MathUtils.radToDeg(obj.rotation.x);
+  const ry = THREE.MathUtils.radToDeg(obj.rotation.y);
+  const rz = THREE.MathUtils.radToDeg(obj.rotation.z);
+
+  const txCard = makeCard('TRANSFORM');
+  txCard.body.append(
+    makeVec3Row('Posisi', worldPos.x, worldPos.y, worldPos.z, 3),
+    makeVec3Row('Rotasi', rx, ry, rz, 1),
+    makeVec3Row('Skala', obj.scale.x, obj.scale.y, obj.scale.z, 2)
+  );
+  el.inspectorBody.appendChild(txCard.card);
+
+  const stats = obj.isMesh
+    ? { triangles: getMeshTriangles(obj), vertices: getMeshVertices(obj), meshCount: 1 }
+    : getSubtreeStats(obj);
+  const geoCard = makeCard('GEOMETRI');
+  geoCard.body.append(
+    makeKvRow('Segitiga', fmtInt(stats.triangles), true),
+    makeKvRow('Vertex', fmtInt(stats.vertices))
+  );
+  if (!obj.isMesh) {
+    geoCard.body.append(makeKvRow('Mesh Anak', fmtInt(stats.meshCount)));
+  }
+
+  const bbox = new THREE.Box3().setFromObject(obj);
+  if (!bbox.isEmpty()) {
+    const sz = bbox.getSize(new THREE.Vector3());
+    geoCard.body.append(makeKvRow('Ukuran (m)', `${fmtNum(sz.x, 2)} × ${fmtNum(sz.y, 2)} × ${fmtNum(sz.z, 2)}`));
+  }
+  el.inspectorBody.appendChild(geoCard.card);
+
+  const matSet = new Set();
+  if (obj.isMesh) {
+    const orig = state.originalMaterials.get(obj.uuid) || obj.material;
+    const list = Array.isArray(orig) ? orig : [orig];
+    list.forEach((m) => m && matSet.add(m));
+  } else {
+    obj.traverse((child) => {
+      if (child.isMesh && matSet.size < 8) {
+        const orig = state.originalMaterials.get(child.uuid) || child.material;
+        const list = Array.isArray(orig) ? orig : [orig];
+        list.forEach((m) => m && matSet.add(m));
+      }
+    });
+  }
+
+  if (matSet.size > 0) {
+    const matCard = makeCard('MATERIAL & TEKSTUR');
+    for (const mat of matSet) {
+      const box = document.createElement('div');
+      box.className = 'mat-item';
+
+      const head = document.createElement('div');
+      head.className = 'mat-header';
+
+      const swatch = document.createElement('span');
+      swatch.className = 'mat-swatch';
+      if (mat.color?.getStyle) swatch.style.background = mat.color.getStyle();
+      else swatch.style.background = '#64748b';
+
+      const mName = document.createElement('span');
+      mName.className = 'mat-name';
+      mName.textContent = mat.name || mat.type || 'Material';
+
+      head.append(swatch, mName);
+      box.appendChild(head);
+
+      const texTags = document.createElement('div');
+      texTags.className = 'tex-tags';
+      const texInfos = collectTextureInfo(mat);
+      if (texInfos.length === 0) {
+        const noneTag = document.createElement('span');
+        noneTag.className = 'tex-tag is-none';
+        noneTag.textContent = 'Tanpa tekstur';
+        texTags.appendChild(noneTag);
+      } else {
+        for (const info of texInfos) {
+          const tag = document.createElement('span');
+          tag.className = 'tex-tag';
+          tag.textContent = info;
+          texTags.appendChild(tag);
+        }
+      }
+      box.appendChild(texTags);
+      matCard.body.appendChild(box);
+    }
+    el.inspectorBody.appendChild(matCard.card);
+  }
+}
+
+// ---------- Object Selection ----------
+function selectObject(uuid) {
+  state.selectedUuid = uuid;
+  const obj = uuid ? state.nodeMap.get(uuid) || null : null;
+
+  if (obj) {
+    let curr = obj.parent;
+    while (curr && curr !== state.modelRoot && curr !== scene) {
+      state.expandedUuids.add(curr.uuid);
+      curr = curr.parent;
+    }
+  }
+
+  updateSelectionBox(obj);
+  renderHierarchy();
+  renderInspector(obj);
+
+  if (obj) {
+    const activeRow = el.hierarchyList.querySelector(`.tree-row.is-selected`);
+    activeRow?.scrollIntoView({ block: 'nearest' });
+  }
+}
+
+// ---------- Pointer Raycasting (Mouse Left Click + Touch Tap Fallback) ----------
+let downInfo = null;
+
+el.canvas.addEventListener('pointerdown', (e) => {
+  closeFileMenu();
+  // Never start selection when interacting with TransformControls gizmo
+  if (isDraggingTransform || transformControls.dragging || (transformHelper.visible && transformControls.axis !== null)) {
+    downInfo = null;
+    return;
+  }
+  const isLeftMouse = e.pointerType === 'mouse' && e.button === 0;
+  const isTouch = e.pointerType === 'touch' && e.isPrimary;
+  if (isLeftMouse || isTouch) {
+    downInfo = { x: e.clientX, y: e.clientY, pointerType: e.pointerType, time: performance.now() };
+  } else {
+    downInfo = null;
+  }
+});
+
+el.canvas.addEventListener('pointerup', (e) => {
+  if (!downInfo) return;
+  if (isDraggingTransform || transformControls.dragging) {
+    downInfo = null;
+    return;
+  }
+  const dx = e.clientX - downInfo.x;
+  const dy = e.clientY - downInfo.y;
+  const dist = Math.hypot(dx, dy);
+  const dt = performance.now() - downInfo.time;
+  const maxMove = downInfo.pointerType === 'touch' ? 9 : 6;
+  const maxDuration = downInfo.pointerType === 'touch' ? 400 : 800;
+  downInfo = null;
+
+  if (dist > maxMove || dt > maxDuration) return;
+
+  const rect = el.canvas.getBoundingClientRect();
+  pointerNDC.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+  pointerNDC.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+
+  raycaster.setFromCamera(pointerNDC, camera);
+
+  // Check PointLight markers first so users can click lamps in the viewport
+  if (lightingState.pointLights.length > 0) {
+    const markers = lightingState.pointLights.map((p) => p.marker);
+    const lightHits = raycaster.intersectObjects(markers, false);
+    if (lightHits.length > 0) {
+      const id = lightHits[0].object.userData.pointLightId;
+      if (id) {
+        setRightTab('lighting');
+        selectPointLight(id);
+        return;
+      }
+    }
+  }
+
+  if (!state.modelRoot) return;
+
+  const hits = raycaster.intersectObject(state.modelRoot, true);
+  const meshHit = hits.find((h) => h.object && h.object.isMesh && h.object.visible);
+
+  if (meshHit) {
+    selectObject(meshHit.object.uuid);
+  } else {
+    selectObject(null);
+  }
+});
+
+el.canvas.addEventListener('pointercancel', () => {
+  downInfo = null;
+});
+
+// ---------- Menu, Tabs & Toolbar Wiring ----------
+function closeFileMenu() {
+  el.menuFileDropdown.hidden = true;
+  el.menuFileBtn.setAttribute('aria-expanded', 'false');
+}
+
+function toggleFileMenu() {
+  const isOpen = !el.menuFileDropdown.hidden;
+  el.menuFileDropdown.hidden = isOpen;
+  el.menuFileBtn.setAttribute('aria-expanded', String(!isOpen));
+}
+
+function openFilePicker() {
+  closeFileMenu();
+  el.fileInput.value = '';
+  el.fileInput.click();
+}
+
+el.menuFileBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  toggleFileMenu();
+});
+
+document.addEventListener('click', (e) => {
+  if (!el.menuFileGroup.contains(e.target)) closeFileMenu();
+});
+
+el.actionImportGlb.addEventListener('click', openFilePicker);
+el.viewportImportBtn.addEventListener('click', openFilePicker);
+el.actionResetMenu.addEventListener('click', () => {
+  closeFileMenu();
+  resetCamera();
+});
+el.btnResetCamera.addEventListener('click', resetCamera);
+
+el.fileInput.addEventListener('change', (e) => {
+  const file = e.target.files?.[0];
+  if (file) loadGlbFile(file);
+});
+
+el.toggleGrid.addEventListener('click', () => {
+  state.gridVisible = !state.gridVisible;
+  gridGroup.visible = state.gridVisible;
+  el.toggleGrid.classList.toggle('is-active', state.gridVisible);
+  el.toggleGrid.setAttribute('aria-pressed', String(state.gridVisible));
+});
+
+el.toggleTextures.addEventListener('click', () => {
+  state.texturesEnabled = !state.texturesEnabled;
+  el.toggleTextures.classList.toggle('is-active', state.texturesEnabled);
+  el.toggleTextures.setAttribute('aria-pressed', String(state.texturesEnabled));
+  applyMaterialFlags();
+  showToast(state.texturesEnabled ? 'Tekstur aktif' : 'Mode clay (tanpa tekstur)', 'ok');
+});
+
+el.toggleWireframe.addEventListener('click', () => {
+  state.wireframeEnabled = !state.wireframeEnabled;
+  el.toggleWireframe.classList.toggle('is-active', state.wireframeEnabled);
+  el.toggleWireframe.setAttribute('aria-pressed', String(state.wireframeEnabled));
+  applyMaterialFlags();
+});
+
+el.cycleLighting.addEventListener('click', () => {
+  const currentIdx = PRESET_ORDER.indexOf(lightingState.preset);
+  const nextKey = PRESET_ORDER[(currentIdx + 1) % PRESET_ORDER.length];
+  applyPreset(nextKey, true);
+});
+
+el.toggleLeftPanel.addEventListener('click', () => {
+  const collapsed = el.workspace.classList.toggle('left-collapsed');
+  el.toggleLeftPanel.classList.toggle('is-active', !collapsed);
+  el.toggleLeftPanel.setAttribute('aria-pressed', String(!collapsed));
+});
+
+el.toggleRightPanel.addEventListener('click', () => {
+  const collapsed = el.workspace.classList.toggle('right-collapsed');
+  el.toggleRightPanel.classList.toggle('is-active', !collapsed);
+  el.toggleRightPanel.setAttribute('aria-pressed', String(!collapsed));
+});
+
+el.tabInspector.addEventListener('click', () => setRightTab('inspector'));
+el.tabLighting.addEventListener('click', () => setRightTab('lighting'));
+
+// Lighting Controls Wiring
+el.presetButtons.forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const key = btn.dataset.preset;
+    if (key) applyPreset(key, true);
+  });
+});
+
+el.exposureSlider.addEventListener('input', (e) => {
+  const val = parseFloat(e.target.value);
+  lightingState.exposure = val;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = val;
+  el.exposureVal.textContent = val.toFixed(2);
+});
+
+el.sunAzimuth.addEventListener('input', (e) => {
+  const val = parseFloat(e.target.value);
+  lightingState.sun.azimuth = val;
+  el.sunAzimuthVal.textContent = `${Math.round(val)}°`;
+  updateSunAndShadowBounds();
+});
+
+el.sunElevation.addEventListener('input', (e) => {
+  const val = parseFloat(e.target.value);
+  lightingState.sun.elevation = val;
+  el.sunElevationVal.textContent = `${Math.round(val)}°`;
+  updateSunAndShadowBounds();
+});
+
+el.sunColor.addEventListener('input', (e) => {
+  const hex = e.target.value;
+  lightingState.sun.color = hex;
+  el.sunColorHex.textContent = hex.toUpperCase();
+  updateSunAndShadowBounds();
+});
+
+el.sunIntensity.addEventListener('input', (e) => {
+  const val = parseFloat(e.target.value);
+  lightingState.sun.intensity = val;
+  el.sunIntensityVal.textContent = val.toFixed(2);
+  updateSunAndShadowBounds();
+});
+
+el.hemiSkyColor.addEventListener('input', (e) => {
+  const hex = e.target.value;
+  lightingState.hemi.skyColor = hex;
+  el.hemiSkyHex.textContent = hex.toUpperCase();
+  updateHemisphereLight();
+});
+
+el.hemiGroundColor.addEventListener('input', (e) => {
+  const hex = e.target.value;
+  lightingState.hemi.groundColor = hex;
+  el.hemiGroundHex.textContent = hex.toUpperCase();
+  updateHemisphereLight();
+});
+
+el.hemiIntensity.addEventListener('input', (e) => {
+  const val = parseFloat(e.target.value);
+  lightingState.hemi.intensity = val;
+  el.hemiIntensityVal.textContent = val.toFixed(2);
+  updateHemisphereLight();
+});
+
+// PointLight UI Wiring
+el.plAddBtn.addEventListener('click', addPointLight);
+el.plDeleteBtn.addEventListener('click', deleteSelectedPointLight);
+
+el.plColor.addEventListener('input', (e) => {
+  const sel = getSelectedPointLight();
+  if (!sel) return;
+  const hex = e.target.value;
+  sel.color = hex;
+  sel.light.color.set(hex);
+  sel.marker.material.color.set(hex);
+  el.plColorHex.textContent = hex.toUpperCase();
+  renderPointLightUi();
+});
+
+el.plIntensity.addEventListener('input', (e) => {
+  const sel = getSelectedPointLight();
+  if (!sel) return;
+  const val = parseFloat(e.target.value);
+  sel.intensity = val;
+  sel.light.intensity = val;
+  el.plIntensityVal.textContent = val.toFixed(1);
+  // Update metadata in list row without rebuilding the slider being dragged
+  const activeMeta = el.plList.querySelector('.pl-item.is-selected .pl-item-meta');
+  if (activeMeta) activeMeta.textContent = `${val.toFixed(1)} | ${sel.distance === 0 ? '∞' : `${sel.distance.toFixed(0)}m`}`;
+});
+
+el.plDistance.addEventListener('input', (e) => {
+  const sel = getSelectedPointLight();
+  if (!sel) return;
+  const val = parseFloat(e.target.value);
+  sel.distance = val;
+  sel.light.distance = val;
+  el.plDistanceVal.textContent = val === 0 ? '∞' : `${val.toFixed(1)} m`;
+  const activeMeta = el.plList.querySelector('.pl-item.is-selected .pl-item-meta');
+  if (activeMeta) activeMeta.textContent = `${sel.intensity.toFixed(1)} | ${val === 0 ? '∞' : `${val.toFixed(0)}m`}`;
+});
+
+// Shadow Controls Wiring
+el.shadowToggleBtn.addEventListener('click', () => {
+  lightingState.shadows.enabled = !lightingState.shadows.enabled;
+  applyShadowSettings(true);
+});
+
+el.shadowResButtons.forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const res = Number(btn.dataset.shadowRes);
+    if (!res) return;
+    lightingState.shadows.quality = res;
+    applyShadowSettings(lightingState.shadows.enabled);
+  });
+});
+
+el.hierarchySearch.addEventListener('input', (e) => {
+  state.searchQuery = e.target.value;
+  renderHierarchy();
+});
+
+// Keyboard shortcuts (for Bluetooth keyboard / ChromeOS desktop mode)
+window.addEventListener('keydown', (e) => {
+  if (e.target instanceof HTMLInputElement) return;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') {
+    e.preventDefault();
+    openFilePicker();
+  } else if (e.key.toLowerCase() === 'r') {
+    e.preventDefault();
+    resetCamera();
+  } else if (e.key.toLowerCase() === 'g') {
+    el.toggleGrid.click();
+  } else if (e.key.toLowerCase() === 'w') {
+    el.toggleWireframe.click();
+  } else if (e.key === 'Escape') {
+    closeFileMenu();
+    selectObject(null);
+  }
+});
+
+// Drag-and-drop GLB onto viewport
+let dragDepth = 0;
+el.viewportWrap.addEventListener('dragenter', (e) => {
+  e.preventDefault();
+  dragDepth += 1;
+  el.dropOverlay.hidden = false;
+});
+el.viewportWrap.addEventListener('dragover', (e) => {
+  e.preventDefault();
+});
+el.viewportWrap.addEventListener('dragleave', () => {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) el.dropOverlay.hidden = true;
+});
+el.viewportWrap.addEventListener('drop', (e) => {
+  e.preventDefault();
+  dragDepth = 0;
+  el.dropOverlay.hidden = true;
+  const file = e.dataTransfer?.files?.[0];
+  if (file) loadGlbFile(file);
+});
+
+// ---------- Mini Orientation Gizmo Renderer ----------
+const gizmoCtx = el.gizmoCanvas.getContext('2d');
+const invQuat = new THREE.Quaternion();
+const gizmoAxes = [
+  { label: 'X', dir: new THREE.Vector3(1, 0, 0), color: '#f87171' },
+  { label: 'Y', dir: new THREE.Vector3(0, 1, 0), color: '#4ade80' },
+  { label: 'Z', dir: new THREE.Vector3(0, 0, 1), color: '#60a5fa' },
+];
+
+function drawOrientationGizmo() {
+  const ctx = gizmoCtx;
+  if (!ctx) return;
+  const w = el.gizmoCanvas.width;
+  const h = el.gizmoCanvas.height;
+  const cx = w / 2;
+  const cy = h / 2;
+  const len = 38;
+
+  ctx.clearRect(0, 0, w, h);
+
+  ctx.beginPath();
+  ctx.arc(cx, cy, 52, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(13, 16, 22, 0.45)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  invQuat.copy(camera.quaternion).invert();
+  const projected = gizmoAxes
+    .map((a) => {
+      const v = a.dir.clone().applyQuaternion(invQuat);
+      return { ...a, x: cx + v.x * len, y: cy - v.y * len, z: v.z };
+    })
+    .sort((a, b) => a.z - b.z);
+
+  for (const a of projected) {
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(a.x, a.y);
+    ctx.strokeStyle = a.color;
+    ctx.lineWidth = a.z >= 0 ? 4 : 2.5;
+    ctx.globalAlpha = a.z >= 0 ? 1 : 0.48;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(a.x, a.y, a.z >= 0 ? 12 : 9.5, 0, Math.PI * 2);
+    ctx.fillStyle = a.color;
+    ctx.fill();
+
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = '#0a0e14';
+    ctx.font = 'bold 13px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(a.label, a.x, a.y + 0.5);
+  }
+}
+
+// ---------- Main Render Loop & Live FPS ----------
+let frameCount = 0;
+let fpsLastTime = performance.now();
+
+function animate(now) {
+  requestAnimationFrame(animate);
+
+  if (state.cameraAnim) {
+    const tRaw = (now - state.cameraAnim.startTime) / state.cameraAnim.duration;
+    const t = Math.min(1, Math.max(0, tRaw));
+    const ease = 1 - Math.pow(1 - t, 3);
+    camera.position.lerpVectors(state.cameraAnim.fromPos, state.cameraAnim.toPos, ease);
+    controls.target.lerpVectors(state.cameraAnim.fromTarget, state.cameraAnim.toTarget, ease);
+    if (t >= 1) state.cameraAnim = null;
+  }
+
+  // Keep PointLight selection rings billboarded toward camera
+  for (const item of lightingState.pointLights) {
+    if (item.halo.visible) {
+      item.halo.quaternion.copy(camera.quaternion);
+    }
+  }
+
+  controls.update();
+  renderer.render(scene, camera);
+  drawOrientationGizmo();
+
+  frameCount += 1;
+  const elapsed = now - fpsLastTime;
+  if (elapsed >= 450) {
+    const fps = Math.round((frameCount * 1000) / elapsed);
+    el.statusFps.textContent = `${fps} FPS`;
+    el.statusFps.className = fps >= 45 ? 'status-fps' : fps >= 24 ? 'status-fps is-mid' : 'status-fps is-low';
+    frameCount = 0;
+    fpsLastTime = now;
+  }
+}
+
+requestAnimationFrame(animate);

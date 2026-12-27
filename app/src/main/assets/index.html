@@ -1,0 +1,464 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>Zonerays</title>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "./vendor/three/core/three.module.min.js",
+        "three/addons/": "./vendor/three/jsm/"
+      }
+    }
+  </script>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <input
+    id="glb-file-input"
+    type="file"
+    accept=".glb,.gltf,model/gltf-binary,model/gltf+json,application/octet-stream"
+    hidden
+  />
+
+  <div id="app" class="app-shell">
+    <!-- Top Desktop Menu Bar -->
+    <header class="menubar" role="menubar">
+      <div class="menubar-left">
+        <div class="brand" aria-label="Zonerays">
+          <svg class="brand-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 2L21 7V17L12 22L3 17V7L12 2Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" />
+            <path d="M12 2V22M21 7L3 17M3 7L21 17" fill="none" stroke="currentColor" stroke-width="1.2" opacity="0.45" />
+            <line x1="2" y1="19" x2="22" y2="5" stroke="#22D3EE" stroke-width="1.8" stroke-linecap="round" />
+          </svg>
+          <span class="brand-name">Zonerays</span>
+        </div>
+
+        <div class="menu-divider"></div>
+
+        <div class="menu-group" id="file-menu-group">
+          <button
+            id="menu-file-btn"
+            class="menu-trigger"
+            type="button"
+            aria-haspopup="menu"
+            aria-expanded="false"
+          >
+            File
+            <svg class="chevron-down" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+
+          <div id="menu-file-dropdown" class="dropdown-menu" role="menu" hidden>
+            <button id="action-import-glb" class="dropdown-item" type="button" role="menuitem">
+              <svg class="item-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" />
+                <polyline points="14 2 14 8 20 8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" />
+                <path d="M12 18v-6M9 15l3-3 3 3" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              <span>Import GLB...</span>
+              <kbd>Ctrl+O</kbd>
+            </button>
+            <div class="dropdown-separator"></div>
+            <button id="action-reset-camera-menu" class="dropdown-item" type="button" role="menuitem">
+              <svg class="item-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M3 12a9 9 0 1 0 3-6.7L3 8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+                <polyline points="3 3 3 8 8 8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              <span>Reset Kamera</span>
+              <kbd>R</kbd>
+            </button>
+          </div>
+        </div>
+
+        <button id="btn-reset-camera" class="menu-trigger menu-action" type="button" title="Reset Kamera (R)">
+          <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M3 12a9 9 0 1 0 3-6.7L3 8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+            <polyline points="3 3 3 8 8 8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>Reset Kamera</span>
+        </button>
+      </div>
+
+      <div class="menubar-right">
+        <button id="toggle-grid" class="tool-toggle is-active" type="button" title="Tampilkan / Sembunyikan Grid" aria-pressed="true">
+          <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="3" y="3" width="18" height="18" rx="2" fill="none" stroke="currentColor" stroke-width="1.7" />
+            <path d="M3 9h18M3 15h18M9 3v18M15 3v18" fill="none" stroke="currentColor" stroke-width="1.4" />
+          </svg>
+          <span>Grid</span>
+        </button>
+
+        <button id="toggle-textures" class="tool-toggle is-active" type="button" title="Aktifkan / Matikan Tekstur (Mode Clay)" aria-pressed="true">
+          <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="3" y="3" width="18" height="18" rx="2" fill="none" stroke="currentColor" stroke-width="1.7" />
+            <path d="M3 15l5-5 4 4 3-3 6 6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" />
+            <circle cx="8.5" cy="8.5" r="1.4" fill="currentColor" />
+          </svg>
+          <span>Tekstur</span>
+        </button>
+
+        <button id="toggle-wireframe" class="tool-toggle" type="button" title="Mode Wireframe" aria-pressed="false">
+          <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" />
+            <path d="M3 7l9 5 9-5M12 12v10M12 2v10" fill="none" stroke="currentColor" stroke-width="1.4" />
+          </svg>
+          <span>Wire</span>
+        </button>
+
+        <button id="cycle-lighting" class="tool-toggle is-active" type="button" title="Ganti Preset Pencahayaan">
+          <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="4.2" fill="none" stroke="currentColor" stroke-width="1.7" />
+            <path d="M12 2v2.5M12 19.5V22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M2 12h2.5M19.5 12H22M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+          </svg>
+          <span id="lighting-label">Siang</span>
+        </button>
+
+        <div class="menu-divider"></div>
+
+        <button id="toggle-left-panel" class="icon-toggle is-active" type="button" title="Panel Hierarki" aria-pressed="true">
+          <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.7" />
+            <line x1="9" y1="4" x2="9" y2="20" stroke="currentColor" stroke-width="1.7" />
+          </svg>
+        </button>
+        <button id="toggle-right-panel" class="icon-toggle is-active" type="button" title="Panel Inspektor" aria-pressed="true">
+          <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.7" />
+            <line x1="15" y1="4" x2="15" y2="20" stroke="currentColor" stroke-width="1.7" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main 3-Pane Desktop Workspace -->
+    <main class="workspace" id="workspace">
+      <!-- Left Panel: Model Hierarchy -->
+      <aside class="panel panel-left" id="panel-left" aria-label="Hierarki Model">
+        <div class="panel-header">
+          <span class="panel-title">HIERARKI</span>
+          <span id="hierarchy-count" class="badge">0</span>
+        </div>
+        <div id="hierarchy-search-wrap" class="panel-search" hidden>
+          <input id="hierarchy-search" type="search" placeholder="Cari objek..." autocomplete="off" spellcheck="false" />
+        </div>
+        <div id="hierarchy-list" class="panel-body hierarchy-tree" role="tree">
+          <div class="empty-state">
+            <svg class="empty-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+              <path d="M12 12l8-4.5M12 12v9M12 12L4 7.5" fill="none" stroke="currentColor" stroke-width="1.3" opacity="0.6" />
+            </svg>
+            <p class="empty-title">Belum ada model</p>
+            <p class="empty-sub">Import file .GLB lewat menu File &gt; Import GLB</p>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Center: 3D Viewport -->
+      <section class="viewport-wrap" id="viewport-wrap" aria-label="Viewport 3D">
+        <canvas id="viewport-canvas"></canvas>
+
+        <!-- Axis Orientation Gizmo -->
+        <div class="axis-gizmo" aria-hidden="true">
+          <canvas id="gizmo-canvas" width="128" height="128"></canvas>
+        </div>
+
+        <!-- Subtle Empty Viewport Callout -->
+        <div id="viewport-empty" class="viewport-empty">
+          <button id="viewport-import-btn" class="primary-cta" type="button">
+            <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M12 16V4M7 9l5-5 5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+              <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+            </svg>
+            Import GLB
+          </button>
+          <p class="viewport-hint">
+            <span><strong>Klik Kiri</strong> Pilih</span>
+            <span class="dot">&bull;</span>
+            <span><strong>Seret Kanan</strong> Putar</span>
+            <span class="dot">&bull;</span>
+            <span><strong>Seret Tengah</strong> Geser</span>
+            <span class="dot">&bull;</span>
+            <span><strong>Scroll</strong> Zoom</span>
+          </p>
+        </div>
+
+        <!-- Loading Overlay -->
+        <div id="loading-overlay" class="loading-overlay" hidden>
+          <div class="spinner"></div>
+          <span id="loading-text">Memuat model...</span>
+        </div>
+
+        <!-- Transient Toast -->
+        <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+        <!-- Drag & Drop Overlay -->
+        <div id="drop-overlay" class="drop-overlay" hidden>
+          <div class="drop-card">Lepaskan file .GLB di sini</div>
+        </div>
+      </section>
+
+      <!-- Right Panel: Inspektor / Pencahayaan Tabs -->
+      <aside class="panel panel-right" id="panel-right" aria-label="Panel Kanan">
+        <div class="panel-tabs" role="tablist" aria-label="Tab Panel Kanan">
+          <button
+            id="tab-inspector"
+            class="panel-tab is-active"
+            type="button"
+            role="tab"
+            aria-selected="true"
+            aria-controls="inspector-panel-wrap"
+          >
+            <span>INSPEKTOR</span>
+            <span id="selected-type-badge" class="tab-badge" hidden>Mesh</span>
+          </button>
+          <button
+            id="tab-lighting"
+            class="panel-tab"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="lighting-panel-wrap"
+          >
+            <span>PENCAHAYAAN</span>
+          </button>
+        </div>
+
+        <!-- Tab 1: Inspector -->
+        <div id="inspector-panel-wrap" class="panel-body inspector-content" role="tabpanel" aria-labelledby="tab-inspector">
+          <div id="inspector-body" style="display:flex;flex-direction:column;gap:8px;height:100%;">
+            <div class="empty-state">
+              <svg class="empty-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.4" />
+                <line x1="12" y1="8" x2="12" y2="8.01" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                <line x1="12" y1="11.5" x2="12" y2="16" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+              </svg>
+              <p class="empty-title">Tidak ada objek dipilih</p>
+              <p class="empty-sub">Klik objek di viewport atau daftar hierarki untuk melihat detailnya</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 2: Pencahayaan -->
+        <div id="lighting-panel-wrap" class="panel-body inspector-content" role="tabpanel" aria-labelledby="tab-lighting" hidden>
+          <!-- Preset -->
+          <div class="inspector-card">
+            <div class="inspector-card-title">
+              <span>PRESET</span>
+              <span class="perf-badge is-light">Ringan</span>
+            </div>
+            <div class="inspector-card-body">
+              <div class="segmented" role="group" aria-label="Preset Pencahayaan">
+                <button class="seg-btn is-active" type="button" data-preset="siang">Siang</button>
+                <button class="seg-btn" type="button" data-preset="sore">Sore</button>
+                <button class="seg-btn" type="button" data-preset="malam">Malam</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Exposure (ACESFilmicToneMapping) -->
+          <div class="inspector-card">
+            <div class="inspector-card-title">
+              <span>EXPOSURE (ACES)</span>
+              <span class="perf-badge is-light">Ringan</span>
+            </div>
+            <div class="inspector-card-body">
+              <div class="control-group">
+                <div class="control-head">
+                  <label class="control-label" for="exposure-slider">Exposure</label>
+                  <span id="exposure-val" class="control-val">1.05</span>
+                </div>
+                <input id="exposure-slider" class="slider" type="range" min="0.1" max="3.0" step="0.05" value="1.05" />
+              </div>
+            </div>
+          </div>
+
+          <!-- Matahari (DirectionalLight) -->
+          <div class="inspector-card">
+            <div class="inspector-card-title">
+              <span>MATAHARI</span>
+              <span class="perf-badge is-light">Ringan</span>
+            </div>
+            <div class="inspector-card-body">
+              <div class="control-group">
+                <div class="control-head">
+                  <label class="control-label" for="sun-azimuth">Arah</label>
+                  <span id="sun-azimuth-val" class="control-val">42°</span>
+                </div>
+                <input id="sun-azimuth" class="slider" type="range" min="0" max="360" step="1" value="42" />
+              </div>
+
+              <div class="control-group">
+                <div class="control-head">
+                  <label class="control-label" for="sun-elevation">Ketinggian</label>
+                  <span id="sun-elevation-val" class="control-val">54°</span>
+                </div>
+                <input id="sun-elevation" class="slider" type="range" min="5" max="89" step="1" value="54" />
+              </div>
+
+              <div class="color-row">
+                <label class="control-label" for="sun-color">Warna</label>
+                <div class="color-picker-wrap">
+                  <input id="sun-color" class="color-input" type="color" value="#fff6e8" />
+                  <span id="sun-color-hex" class="color-hex">#FFF6E8</span>
+                </div>
+              </div>
+
+              <div class="control-group">
+                <div class="control-head">
+                  <label class="control-label" for="sun-intensity">Intensitas</label>
+                  <span id="sun-intensity-val" class="control-val">2.40</span>
+                </div>
+                <input id="sun-intensity" class="slider" type="range" min="0" max="5" step="0.05" value="2.4" />
+              </div>
+            </div>
+          </div>
+
+          <!-- Cahaya Sekitar (HemisphereLight) -->
+          <div class="inspector-card">
+            <div class="inspector-card-title">
+              <span>CAHAYA SEKITAR</span>
+              <span class="perf-badge is-light">Ringan</span>
+            </div>
+            <div class="inspector-card-body">
+              <div class="color-row">
+                <label class="control-label" for="hemi-sky-color">Warna Langit</label>
+                <div class="color-picker-wrap">
+                  <input id="hemi-sky-color" class="color-input" type="color" value="#dce8ff" />
+                  <span id="hemi-sky-hex" class="color-hex">#DCE8FF</span>
+                </div>
+              </div>
+
+              <div class="color-row">
+                <label class="control-label" for="hemi-ground-color">Warna Tanah</label>
+                <div class="color-picker-wrap">
+                  <input id="hemi-ground-color" class="color-input" type="color" value="#323b4a" />
+                  <span id="hemi-ground-hex" class="color-hex">#323B4A</span>
+                </div>
+              </div>
+
+              <div class="control-group">
+                <div class="control-head">
+                  <label class="control-label" for="hemi-intensity">Intensitas</label>
+                  <span id="hemi-intensity-val" class="control-val">0.95</span>
+                </div>
+                <input id="hemi-intensity" class="slider" type="range" min="0" max="3" step="0.05" value="0.95" />
+              </div>
+            </div>
+          </div>
+
+          <!-- PointLight -->
+          <div class="inspector-card">
+            <div class="inspector-card-title">
+              <span>POINT LIGHT</span>
+              <span class="perf-badge is-heavy">Berat</span>
+            </div>
+            <div class="inspector-card-body">
+              <div class="pl-actions">
+                <button id="pl-add-btn" class="btn-sm btn-add" type="button">+ Tambah Lampu</button>
+                <button id="pl-delete-btn" class="btn-sm btn-danger" type="button" disabled>Hapus</button>
+              </div>
+
+              <div id="pl-list" class="pl-list">
+                <p class="hint-micro">Belum ada PointLight. Klik Tambah Lampu untuk menambahkan sumber cahaya titik.</p>
+              </div>
+
+              <div id="pl-editor" class="pl-editor" hidden>
+                <div class="kv-row">
+                  <span class="kv-label">Terpilih</span>
+                  <span id="pl-selected-name" class="kv-value is-highlight">PointLight 1</span>
+                </div>
+
+                <div class="vec3-row">
+                  <span class="vec3-label">Posisi</span>
+                  <div class="vec3-grid">
+                    <div class="axis-pill"><span class="axis-key x">X</span><span id="pl-pos-x" class="axis-val">0.00</span></div>
+                    <div class="axis-pill"><span class="axis-key y">Y</span><span id="pl-pos-y" class="axis-val">0.00</span></div>
+                    <div class="axis-pill"><span class="axis-key z">Z</span><span id="pl-pos-z" class="axis-val">0.00</span></div>
+                  </div>
+                </div>
+                <p class="hint-micro">Geser panah gizmo dengan mouse untuk memindahkan posisi.</p>
+
+                <div class="color-row">
+                  <label class="control-label" for="pl-color">Warna</label>
+                  <div class="color-picker-wrap">
+                    <input id="pl-color" class="color-input" type="color" value="#38bdf8" />
+                    <span id="pl-color-hex" class="color-hex">#38BDF8</span>
+                  </div>
+                </div>
+
+                <div class="control-group">
+                  <div class="control-head">
+                    <label class="control-label" for="pl-intensity">Intensitas</label>
+                    <span id="pl-intensity-val" class="control-val">6.0</span>
+                  </div>
+                  <input id="pl-intensity" class="slider" type="range" min="0" max="30" step="0.5" value="6" />
+                </div>
+
+                <div class="control-group">
+                  <div class="control-head">
+                    <label class="control-label" for="pl-distance">Jarak</label>
+                    <span id="pl-distance-val" class="control-val">18 m</span>
+                  </div>
+                  <input id="pl-distance" class="slider" type="range" min="0" max="60" step="0.5" value="18" />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Bayangan -->
+          <div class="inspector-card">
+            <div class="inspector-card-title">
+              <span>BAYANGAN</span>
+              <span class="perf-badge is-heavy">Berat</span>
+            </div>
+            <div class="inspector-card-body">
+              <div class="switch-row">
+                <span class="control-label">Bayangan (PCFSoft)</span>
+                <button id="shadow-toggle-btn" class="switch-btn" type="button" aria-pressed="false">MATI</button>
+              </div>
+
+              <div class="control-group">
+                <span class="control-label">Kualitas Shadow Map</span>
+                <div class="segmented" role="group" aria-label="Kualitas Bayangan">
+                  <button class="seg-btn" type="button" data-shadow-res="512">Rendah 512</button>
+                  <button class="seg-btn is-active" type="button" data-shadow-res="1024">Sedang 1024</button>
+                  <button class="seg-btn" type="button" data-shadow-res="2048">Tinggi 2048</button>
+                </div>
+              </div>
+
+              <div class="kv-row">
+                <span class="kv-label">Resolusi Aktif</span>
+                <span id="shadow-info-res" class="kv-value">1024×1024</span>
+              </div>
+              <div class="kv-row">
+                <span class="kv-label">Area Bayangan</span>
+                <span id="shadow-info-area" class="kv-value">Otomatis</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- Bottom Status Bar -->
+    <footer class="statusbar" role="status">
+      <div class="status-left">
+        <span id="status-dot" class="status-dot"></span>
+        <span id="status-filename" class="status-filename" title="Belum ada file dibuka">Tidak ada file</span>
+        <span class="status-sep" id="status-meta-sep" hidden>|</span>
+        <span id="status-meta" class="status-meta" hidden></span>
+      </div>
+      <div class="status-right">
+        <span class="status-engine">Three.js 0.170.0</span>
+        <span class="status-sep">|</span>
+        <span id="status-fps" class="status-fps">-- FPS</span>
+      </div>
+    </footer>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
