@@ -106,6 +106,7 @@ renderer.shadowMap.enabled = false;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
 const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x3d3d3d);
 
 const camera = new THREE.PerspectiveCamera(45, 1, 0.05, 5000);
 const DEFAULT_CAM_POS = new THREE.Vector3(6, 4.4, 6.8);
@@ -245,27 +246,29 @@ function rebuildGrid(size = 16) {
   }
 
   const clamped = Math.max(2, size);
-  gridMajor = new THREE.GridHelper(clamped, 16, 0x3b485c, 0x252e3b);
-  gridMajor.position.y = 0;
-  gridGroup.add(gridMajor);
+  const step = Math.max(1, Math.ceil(clamped / 50));
+  const gridSize = Math.ceil((clamped * 4) / (step * 20)) * step * 20;
 
-  gridMinor = new THREE.GridHelper(clamped, 64, 0x1d2530, 0x1a212c);
-  gridMinor.position.y = -0.0005 * clamped * 0.08;
+  gridMinor = new THREE.GridHelper(gridSize, gridSize / step, 0x4a4a4a, 0x4a4a4a);
   gridGroup.add(gridMinor);
 
-  const half = clamped / 2;
+  gridMajor = new THREE.GridHelper(gridSize, gridSize / (step * 10), 0x585858, 0x585858);
+  gridMajor.position.y = 0.0005;
+  gridGroup.add(gridMajor);
+
+  const half = gridSize / 2;
   const xGeo = new THREE.BufferGeometry().setFromPoints([
     new THREE.Vector3(-half, 0.001, 0),
     new THREE.Vector3(half, 0.001, 0),
   ]);
-  axisLineX = new THREE.Line(xGeo, new THREE.LineBasicMaterial({ color: 0xef4444, transparent: true, opacity: 0.6 }));
+  axisLineX = new THREE.Line(xGeo, new THREE.LineBasicMaterial({ color: 0x9c3d4a }));
   gridGroup.add(axisLineX);
 
   const zGeo = new THREE.BufferGeometry().setFromPoints([
     new THREE.Vector3(0, 0.001, -half),
     new THREE.Vector3(0, 0.001, half),
   ]);
-  axisLineZ = new THREE.Line(zGeo, new THREE.LineBasicMaterial({ color: 0x3b82f6, transparent: true, opacity: 0.6 }));
+  axisLineZ = new THREE.Line(zGeo, new THREE.LineBasicMaterial({ color: 0x638a2c }));
   gridGroup.add(axisLineZ);
 
   // Shadow-receiving floor stays independent of grid toggle so shadows remain visible
@@ -286,8 +289,157 @@ function rebuildGrid(size = 16) {
 }
 rebuildGrid(16);
 
-// Selection Highlight Box
-let selectionBox = null;
+// Selection Silhouette Outline (2px screen-space orange outline)
+const OUTLINE_LAYER = 31;
+let selectedObjectRef = null;
+let outlineTarget = null;
+const outlineBufSize = new THREE.Vector2();
+const outlineClearColor = new THREE.Color();
+const outlineMaskMaterial = new THREE.MeshBasicMaterial({
+  color: 0xffffff,
+  side: THREE.DoubleSide,
+  transparent: false,
+  toneMapped: false,
+  fog: false,
+  depthTest: true,
+  depthWrite: true,
+});
+const outlineScene = new THREE.Scene();
+const outlineCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+const outlineMaterial = new THREE.ShaderMaterial({
+  uniforms: {
+    tMask: { value: null },
+    uTexelSize: { value: new THREE.Vector2(1, 1) },
+    uColor: { value: new THREE.Vector3(1.0, 0x9f / 255.0, 0x2c / 255.0) },
+  },
+  vertexShader: /* glsl */ `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = vec4(position.xy, 0.0, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D tMask;
+    uniform vec2 uTexelSize;
+    uniform vec3 uColor;
+    varying vec2 vUv;
+
+    void main() {
+      float center = texture2D(tMask, vUv).r;
+      if (center > 0.5) discard;
+
+      float maxNeighbor = 0.0;
+      for (int r = 1; r <= 2; r++) {
+        float fr = float(r);
+        float d = fr * 0.70710678;
+        maxNeighbor = max(maxNeighbor, texture2D(tMask, vUv + vec2( fr,  0.0) * uTexelSize).r);
+        maxNeighbor = max(maxNeighbor, texture2D(tMask, vUv + vec2(-fr,  0.0) * uTexelSize).r);
+        maxNeighbor = max(maxNeighbor, texture2D(tMask, vUv + vec2( 0.0,  fr) * uTexelSize).r);
+        maxNeighbor = max(maxNeighbor, texture2D(tMask, vUv + vec2( 0.0, -fr) * uTexelSize).r);
+        maxNeighbor = max(maxNeighbor, texture2D(tMask, vUv + vec2( d,    d) * uTexelSize).r);
+        maxNeighbor = max(maxNeighbor, texture2D(tMask, vUv + vec2(-d,    d) * uTexelSize).r);
+        maxNeighbor = max(maxNeighbor, texture2D(tMask, vUv + vec2( d,   -d) * uTexelSize).r);
+        maxNeighbor = max(maxNeighbor, texture2D(tMask, vUv + vec2(-d,   -d) * uTexelSize).r);
+      }
+
+      if (maxNeighbor <= 0.5) discard;
+      gl_FragColor = vec4(uColor, 1.0);
+    }
+  `,
+  transparent: false,
+  blending: THREE.NoBlending,
+  depthTest: false,
+  depthWrite: false,
+  toneMapped: false,
+});
+const outlineQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), outlineMaterial);
+outlineQuad.frustumCulled = false;
+outlineScene.add(outlineQuad);
+
+function ensureOutlineTarget() {
+  renderer.getDrawingBufferSize(outlineBufSize);
+  const bw = Math.max(1, Math.floor(outlineBufSize.x));
+  const bh = Math.max(1, Math.floor(outlineBufSize.y));
+  if (!outlineTarget) {
+    outlineTarget = new THREE.WebGLRenderTarget(bw, bh, {
+      format: THREE.RGBAFormat,
+      type: THREE.UnsignedByteType,
+      minFilter: THREE.NearestFilter,
+      magFilter: THREE.NearestFilter,
+      wrapS: THREE.ClampToEdgeWrapping,
+      wrapT: THREE.ClampToEdgeWrapping,
+      depthBuffer: true,
+      stencilBuffer: false,
+    });
+  } else if (outlineTarget.width !== bw || outlineTarget.height !== bh) {
+    outlineTarget.setSize(bw, bh);
+  }
+  outlineMaterial.uniforms.uTexelSize.value.set(1 / bw, 1 / bh);
+}
+
+function renderSelectionOutline() {
+  if (!selectedObjectRef) return;
+
+  const savedLayers = [];
+  selectedObjectRef.traverse((child) => {
+    if (child.isMesh || child.isSkinnedMesh || child.isInstancedMesh) {
+      savedLayers.push([child, child.layers.mask]);
+      child.layers.enable(OUTLINE_LAYER);
+    }
+  });
+  if (savedLayers.length === 0) return;
+
+  ensureOutlineTarget();
+  if (!outlineTarget || outlineTarget.width <= 0 || outlineTarget.height <= 0) {
+    for (let i = 0; i < savedLayers.length; i++) {
+      savedLayers[i][0].layers.mask = savedLayers[i][1];
+    }
+    return;
+  }
+
+  const prevTarget = renderer.getRenderTarget();
+  const prevOverride = scene.overrideMaterial;
+  const prevBackground = scene.background;
+  const prevAutoClear = renderer.autoClear;
+  const prevShadowAutoUpdate = renderer.shadowMap.autoUpdate;
+  const prevCameraMask = camera.layers.mask;
+  renderer.getClearColor(outlineClearColor);
+  const prevClearAlpha = renderer.getClearAlpha();
+
+  // Pass 1: Render white silhouette mask strictly into offscreen outlineTarget (never shown on screen)
+  try {
+    renderer.shadowMap.autoUpdate = false;
+    scene.overrideMaterial = outlineMaskMaterial;
+    scene.background = null;
+    camera.layers.set(OUTLINE_LAYER);
+
+    renderer.setRenderTarget(outlineTarget);
+    renderer.setClearColor(0x000000, 1);
+    renderer.clear(true, true, false);
+    renderer.render(scene, camera);
+  } finally {
+    for (let i = 0; i < savedLayers.length; i++) {
+      savedLayers[i][0].layers.mask = savedLayers[i][1];
+    }
+    camera.layers.mask = prevCameraMask;
+    scene.overrideMaterial = prevOverride;
+    scene.background = prevBackground;
+    renderer.setRenderTarget(prevTarget);
+    renderer.setClearColor(outlineClearColor, prevClearAlpha);
+    renderer.shadowMap.autoUpdate = prevShadowAutoUpdate;
+  }
+
+  // Pass 2: Draw only outer 2px orange edge pixels over main render; discard interior & background
+  outlineMaterial.uniforms.tMask.value = outlineTarget.texture;
+  renderer.autoClear = false;
+  try {
+    renderer.render(outlineScene, outlineCamera);
+  } finally {
+    renderer.autoClear = prevAutoClear;
+    outlineMaterial.uniforms.tMask.value = null;
+  }
+}
 
 // Clay material used when Tekstur toggle is turned off
 const clayMaterial = new THREE.MeshStandardMaterial({
@@ -703,6 +855,7 @@ function handleResize() {
   renderer.setSize(w, h, false);
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
+  ensureOutlineTarget();
 }
 const resizeObserver = new ResizeObserver(handleResize);
 resizeObserver.observe(el.viewportWrap);
@@ -865,23 +1018,11 @@ function disposeObjectResources(root) {
 }
 
 function clearSelectionBox() {
-  if (selectionBox) {
-    scene.remove(selectionBox);
-    selectionBox.geometry?.dispose?.();
-    selectionBox.material?.dispose?.();
-    selectionBox = null;
-  }
+  selectedObjectRef = null;
 }
 
 function updateSelectionBox(targetObj) {
-  clearSelectionBox();
-  if (!targetObj) return;
-  const box = new THREE.Box3().setFromObject(targetObj);
-  if (box.isEmpty()) return;
-  selectionBox = new THREE.Box3Helper(box, 0x22d3ee);
-  selectionBox.material.transparent = true;
-  selectionBox.material.opacity = 0.85;
-  scene.add(selectionBox);
+  selectedObjectRef = targetObj || null;
 }
 
 // ---------- Camera Framing & Animation ----------
@@ -1884,6 +2025,7 @@ function animate(now) {
 
   controls.update();
   renderer.render(scene, camera);
+  renderSelectionOutline();
   drawOrientationGizmo();
 
   frameCount += 1;
