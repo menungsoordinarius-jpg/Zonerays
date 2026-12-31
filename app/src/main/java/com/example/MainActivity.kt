@@ -1,14 +1,22 @@
 package com.example
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
+import android.content.ContentValues
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
+import android.util.Base64
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -19,16 +27,42 @@ import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.webkit.WebViewAssetLoader
+import java.io.File
+import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Executors
+import org.json.JSONObject
 
 class MainActivity : ComponentActivity() {
 
   private lateinit var webView: WebView
   private lateinit var assetLoader: WebViewAssetLoader
   private var filePathCallback: ValueCallback<Array<Uri>>? = null
+  private val ioExecutor = Executors.newSingleThreadExecutor()
+
+  @Volatile private var pendingPngBytes: ByteArray? = null
+  @Volatile private var pendingPngFileName: String? = null
+
+  private val storagePermissionLauncher =
+    registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+      val bytes = pendingPngBytes
+      val name = pendingPngFileName
+      pendingPngBytes = null
+      pendingPngFileName = null
+
+      if (granted && bytes != null && name != null) {
+        ioExecutor.execute { savePngLegacy(bytes, name) }
+      } else if (!granted) {
+        notifyWebSaveResult(false, "Izin penyimpanan ditolak")
+      }
+    }
 
   private val filePickerLauncher =
     registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -52,6 +86,162 @@ class MainActivity : ComponentActivity() {
 
       callback.onReceiveValue(uris)
     }
+
+  private inner class RenderBridge {
+    @JavascriptInterface
+    fun savePng(base64Png: String?, rawFileName: String?) {
+      if (base64Png.isNullOrBlank()) {
+        notifyWebSaveResult(false, "Data PNG kosong")
+        return
+      }
+
+      val cleanFileName = sanitizePngFileName(rawFileName)
+
+      ioExecutor.execute {
+        val bytes =
+          try {
+            val payload =
+              base64Png.substringAfter("base64,", base64Png).trim()
+            Base64.decode(payload, Base64.DEFAULT)
+          } catch (_: IllegalArgumentException) {
+            notifyWebSaveResult(false, "Format Base64 PNG tidak valid")
+            return@execute
+          }
+
+        if (bytes.size < 8 || !hasPngSignature(bytes)) {
+          notifyWebSaveResult(false, "File hasil render bukan PNG yang valid")
+          return@execute
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          savePngMediaStoreQ(bytes, cleanFileName)
+        } else {
+          val hasPerm =
+            ContextCompat.checkSelfPermission(
+              this@MainActivity,
+              Manifest.permission.WRITE_EXTERNAL_STORAGE,
+            ) == PackageManager.PERMISSION_GRANTED
+          if (hasPerm) {
+            savePngLegacy(bytes, cleanFileName)
+          } else {
+            pendingPngBytes = bytes
+            pendingPngFileName = cleanFileName
+            runOnUiThread {
+              storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private fun savePngMediaStoreQ(bytes: ByteArray, fileName: String) {
+    val resolver = applicationContext.contentResolver
+    val relativePath = "${Environment.DIRECTORY_PICTURES}/Zonerays"
+    val values =
+      ContentValues().apply {
+        put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+        put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+        put(MediaStore.Images.Media.RELATIVE_PATH, relativePath)
+        put(MediaStore.Images.Media.IS_PENDING, 1)
+      }
+
+    var insertedUri: Uri? = null
+    try {
+      insertedUri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+      if (insertedUri == null) {
+        notifyWebSaveResult(false, "Gagal membuat file di MediaStore")
+        return
+      }
+
+      val output = resolver.openOutputStream(insertedUri)
+      if (output == null) {
+        resolver.delete(insertedUri, null, null)
+        notifyWebSaveResult(false, "Gagal membuka stream penyimpanan")
+        return
+      }
+
+      output.use { stream ->
+        stream.write(bytes)
+        stream.flush()
+      }
+
+      val completeValues =
+        ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+      resolver.update(insertedUri, completeValues, null, null)
+
+      notifyWebSaveResult(true, "Tersimpan: Pictures/Zonerays/$fileName")
+    } catch (e: Exception) {
+      if (insertedUri != null) {
+        runCatching { resolver.delete(insertedUri, null, null) }
+      }
+      notifyWebSaveResult(false, "Gagal menyimpan PNG: ${e.message ?: "error"}")
+    }
+  }
+
+  @Suppress("DEPRECATION")
+  private fun savePngLegacy(bytes: ByteArray, fileName: String) {
+    try {
+      val picturesDir =
+        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+      val outDir = File(picturesDir, "Zonerays")
+      if (!outDir.exists() && !outDir.mkdirs()) {
+        notifyWebSaveResult(false, "Gagal membuat folder Pictures/Zonerays")
+        return
+      }
+
+      val outFile = File(outDir, fileName)
+      FileOutputStream(outFile).use { stream ->
+        stream.write(bytes)
+        stream.flush()
+      }
+
+      MediaScannerConnection.scanFile(
+        applicationContext,
+        arrayOf(outFile.absolutePath),
+        arrayOf("image/png"),
+        null,
+      )
+      notifyWebSaveResult(true, "Tersimpan: Pictures/Zonerays/$fileName")
+    } catch (e: Exception) {
+      notifyWebSaveResult(false, "Gagal menyimpan PNG: ${e.message ?: "error"}")
+    }
+  }
+
+  private fun sanitizePngFileName(rawName: String?): String {
+    val fallbackStamp =
+      SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+    val fallback = "zonerays_render_$fallbackStamp.png"
+    val base = rawName?.trim().orEmpty()
+    if (base.isEmpty()) return fallback
+    val fileOnly = base.substringAfterLast('/').substringAfterLast('\\')
+    val sanitized = fileOnly.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+    if (sanitized.isBlank() || sanitized == ".png") return fallback
+    return if (sanitized.lowercase(Locale.US).endsWith(".png")) sanitized else "$sanitized.png"
+  }
+
+  private fun hasPngSignature(bytes: ByteArray): Boolean {
+    return bytes[0] == 0x89.toByte() &&
+      bytes[1] == 0x50.toByte() &&
+      bytes[2] == 0x4E.toByte() &&
+      bytes[3] == 0x47.toByte() &&
+      bytes[4] == 0x0D.toByte() &&
+      bytes[5] == 0x0A.toByte() &&
+      bytes[6] == 0x1A.toByte() &&
+      bytes[7] == 0x0A.toByte()
+  }
+
+  private fun notifyWebSaveResult(ok: Boolean, message: String) {
+    val safeMessage = JSONObject.quote(message)
+    runOnUiThread {
+      if (::webView.isInitialized && !isDestroyed && !isFinishing) {
+        webView.evaluateJavascript(
+          "window.onZoneraysSaveResult && window.onZoneraysSaveResult($ok, $safeMessage);",
+          null,
+        )
+      }
+    }
+  }
 
   @SuppressLint("SetJavaScriptEnabled")
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -105,6 +295,8 @@ class MainActivity : ComponentActivity() {
           mediaPlaybackRequiresUserGesture = true
           cacheMode = WebSettings.LOAD_DEFAULT
         }
+
+        addJavascriptInterface(RenderBridge(), "ZoneraysBridge")
 
         webViewClient =
           object : WebViewClient() {
@@ -199,6 +391,9 @@ class MainActivity : ComponentActivity() {
   }
 
   override fun onDestroy() {
+    pendingPngBytes = null
+    pendingPngFileName = null
+    ioExecutor.shutdownNow()
     filePathCallback?.onReceiveValue(null)
     filePathCallback = null
     (webView.parent as? ViewGroup)?.removeView(webView)

@@ -88,6 +88,13 @@ const el = {
   shadowResButtons: Array.from(document.querySelectorAll('[data-shadow-res]')),
   shadowInfoRes: document.getElementById('shadow-info-res'),
   shadowInfoArea: document.getElementById('shadow-info-area'),
+  // Render PNG Dialog
+  actionRender: document.getElementById('action-render'),
+  renderDialogOverlay: document.getElementById('render-dialog-overlay'),
+  renderResButtons: Array.from(document.querySelectorAll('[data-render-res]')),
+  renderBgButtons: Array.from(document.querySelectorAll('[data-render-bg]')),
+  renderCancelBtn: document.getElementById('render-cancel-btn'),
+  renderConfirmBtn: document.getElementById('render-confirm-btn'),
 };
 
 // ---------- Three.js Scene Setup ----------
@@ -1914,9 +1921,184 @@ window.addEventListener('keydown', (e) => {
   } else if (e.key.toLowerCase() === 'w') {
     el.toggleWireframe.click();
   } else if (e.key === 'Escape') {
+    closeRenderDialog();
     closeFileMenu();
     selectObject(null);
   }
+});
+
+// ---------- Render ke PNG ----------
+const renderDialogState = {
+  width: 1280,
+  height: 720,
+  bgMode: 'viewport', // 'viewport' | 'transparent'
+};
+
+function openRenderDialog() {
+  if (document.activeElement instanceof HTMLElement) {
+    document.activeElement.blur();
+  }
+  if (!state.modelRoot) {
+    showToast('Belum ada model untuk dirender', 'error');
+    return;
+  }
+  if (el.renderDialogOverlay) {
+    el.renderDialogOverlay.hidden = false;
+  }
+}
+
+function closeRenderDialog() {
+  if (el.renderDialogOverlay) {
+    el.renderDialogOverlay.hidden = true;
+  }
+}
+
+function buildRenderFileName(width, height) {
+  const baseRaw = (state.currentFileName || 'model').replace(/\.(glb|gltf)$/i, '');
+  const baseClean = baseRaw.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 32) || 'model';
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  return `zonerays_${baseClean}_${width}x${height}_${stamp}.png`;
+}
+
+function renderSceneToPng(width, height, bgMode) {
+  if (!state.modelRoot) {
+    showToast('Belum ada model untuk dirender', 'error');
+    return;
+  }
+
+  const prevPixelRatio = renderer.getPixelRatio();
+  const prevSize = new THREE.Vector2();
+  renderer.getSize(prevSize);
+  const prevAspect = camera.aspect;
+  const prevTarget = renderer.getRenderTarget();
+  const prevBackground = scene.background;
+  const prevClearColor = new THREE.Color();
+  renderer.getClearColor(prevClearColor);
+  const prevClearAlpha = renderer.getClearAlpha();
+  const prevAutoClear = renderer.autoClear;
+  const prevShadowAutoUpdate = renderer.shadowMap.autoUpdate;
+  const prevGridVisible = gridGroup.visible;
+  const prevTransformVisible = transformHelper.visible;
+  const prevMarkerVisibility = lightingState.pointLights.map((item) => item.marker.visible);
+
+  let dataUrl = '';
+  try {
+    // Sembunyikan grid, sumbu (di dalam gridGroup), TransformControls, dan penanda lampu
+    gridGroup.visible = false;
+    transformHelper.visible = false;
+    for (let i = 0; i < lightingState.pointLights.length; i++) {
+      lightingState.pointLights[i].marker.visible = false;
+    }
+
+    if (bgMode === 'transparent') {
+      scene.background = null;
+      renderer.setClearColor(0x000000, 0);
+    } else {
+      scene.background = prevBackground;
+      renderer.setClearColor(prevClearColor, 1);
+    }
+
+    renderer.setRenderTarget(null);
+    renderer.setPixelRatio(1);
+    renderer.setSize(width, height, false);
+    camera.aspect = width / height;
+    camera.updateProjectionMatrix();
+
+    renderer.autoClear = true;
+    renderer.clear(true, true, false);
+    // Render langsung tanpa renderSelectionOutline() agar garis tepi oranye tidak ikut ter-render
+    renderer.render(scene, camera);
+
+    dataUrl = renderer.domElement.toDataURL('image/png');
+  } catch (err) {
+    console.error(err);
+    showToast('Gagal merender gambar PNG', 'error');
+    return;
+  } finally {
+    gridGroup.visible = prevGridVisible;
+    transformHelper.visible = prevTransformVisible;
+    for (let i = 0; i < lightingState.pointLights.length; i++) {
+      lightingState.pointLights[i].marker.visible = prevMarkerVisibility[i];
+    }
+    scene.background = prevBackground;
+    renderer.setRenderTarget(prevTarget);
+    renderer.setClearColor(prevClearColor, prevClearAlpha);
+    renderer.autoClear = prevAutoClear;
+    renderer.shadowMap.autoUpdate = prevShadowAutoUpdate;
+    renderer.setPixelRatio(prevPixelRatio);
+    renderer.setSize(prevSize.x, prevSize.y, false);
+    camera.aspect = prevAspect;
+    camera.updateProjectionMatrix();
+    ensureOutlineTarget();
+
+    renderer.render(scene, camera);
+    renderSelectionOutline();
+  }
+
+  if (!dataUrl || !dataUrl.startsWith('data:image/png;base64,')) {
+    showToast('Data gambar PNG tidak valid', 'error');
+    return;
+  }
+
+  const fileName = buildRenderFileName(width, height);
+  const base64 = dataUrl.slice('data:image/png;base64,'.length);
+
+  if (window.ZoneraysBridge && typeof window.ZoneraysBridge.savePng === 'function') {
+    showToast('Menyimpan PNG...', 'ok');
+    window.ZoneraysBridge.savePng(base64, fileName);
+  } else {
+    // Fallback untuk pratinjau browser desktop
+    const link = document.createElement('a');
+    link.href = dataUrl;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    showToast(`Render selesai: ${fileName}`, 'ok');
+  }
+}
+
+window.onZoneraysSaveResult = (ok, message) => {
+  showToast(message || (ok ? 'PNG tersimpan' : 'Gagal menyimpan PNG'), ok ? 'ok' : 'error');
+};
+
+el.actionRender?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  openRenderDialog();
+});
+
+el.renderCancelBtn?.addEventListener('click', closeRenderDialog);
+
+el.renderDialogOverlay?.addEventListener('click', (e) => {
+  if (e.target === el.renderDialogOverlay) closeRenderDialog();
+});
+
+el.renderResButtons.forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const raw = btn.dataset.renderRes || '1280x720';
+    const [wStr, hStr] = raw.split('x');
+    const w = Number(wStr);
+    const h = Number(hStr);
+    if (!w || !h) return;
+    renderDialogState.width = w;
+    renderDialogState.height = h;
+    el.renderResButtons.forEach((b) => b.classList.toggle('is-active', b === btn));
+  });
+});
+
+el.renderBgButtons.forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const mode = btn.dataset.renderBg === 'transparent' ? 'transparent' : 'viewport';
+    renderDialogState.bgMode = mode;
+    el.renderBgButtons.forEach((b) => b.classList.toggle('is-active', b === btn));
+  });
+});
+
+el.renderConfirmBtn?.addEventListener('click', () => {
+  closeRenderDialog();
+  renderSceneToPng(renderDialogState.width, renderDialogState.height, renderDialogState.bgMode);
 });
 
 // Drag-and-drop GLB onto viewport

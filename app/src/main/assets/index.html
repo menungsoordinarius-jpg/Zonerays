@@ -4,7 +4,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="styles.css">
   <title>Zonerays</title>
   <script type="importmap">
   {"imports":{"three":"./vendor/three/core/three.module.min.js","three/addons/":"./vendor/three/jsm/"}}
@@ -38,7 +38,7 @@
         <span>Render</span>
       </button>
       <div class="dropdown-menu">
-        <button type="button">Render</button>
+        <button type="button" id="action-render">Render</button>
         <button type="button">Export</button>
       </div>
     </div>
@@ -193,6 +193,33 @@
     </div>
   </div>
   </main>
+  </div>
+
+  <div id="render-dialog-overlay" class="render-dialog-overlay" hidden>
+    <div class="render-dialog" role="dialog" aria-modal="true" aria-labelledby="render-dialog-title">
+      <div class="render-dialog-title" id="render-dialog-title">Render ke PNG</div>
+
+      <div class="render-dialog-group">
+        <span class="render-dialog-label">Resolusi</span>
+        <div class="render-seg-group" role="group" aria-label="Pilih Resolusi">
+          <button type="button" class="render-seg-btn is-active" data-render-res="1280x720">1280×720</button>
+          <button type="button" class="render-seg-btn" data-render-res="1920x1080">1920×1080</button>
+        </div>
+      </div>
+
+      <div class="render-dialog-group">
+        <span class="render-dialog-label">Latar</span>
+        <div class="render-seg-group" role="group" aria-label="Pilih Latar">
+          <button type="button" class="render-seg-btn is-active" data-render-bg="viewport">Warna viewport</button>
+          <button type="button" class="render-seg-btn" data-render-bg="transparent">Transparan</button>
+        </div>
+      </div>
+
+      <div class="render-dialog-actions">
+        <button type="button" id="render-cancel-btn" class="render-btn">Batal</button>
+        <button type="button" id="render-confirm-btn" class="render-btn is-primary">Render</button>
+      </div>
+    </div>
   </div>
 
   <script>
