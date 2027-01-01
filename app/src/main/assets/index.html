@@ -12,7 +12,7 @@
 </head>
 
 <body>
-  <input type="file" id="glb-file-input" accept=".glb,.gltf" hidden>
+  <input type="file" id="glb-file-input" accept=".glb,.gltf,.bbmodel" hidden>
   <div id="app">
   <div class="navbar">
     <div class="dropdown system-menu-group" id="system-menu-group">
@@ -33,11 +33,22 @@
     </div>
 
     <div class="dropdown" id="file-menu-group">
-      <button type="button" class="nav-btn" id="menu-file-btn">
+      <button type="button" class="nav-btn" id="menu-file-btn" aria-haspopup="true" aria-expanded="false">
         <span>Import</span>
       </button>
       <div class="dropdown-menu" id="menu-file-dropdown" hidden>
         <button type="button" id="action-import-glb">Import GLB</button>
+        <button type="button" id="action-import-bbmodel">Import BBModel</button>
+      </div>
+    </div>
+
+    <div class="dropdown" id="edit-menu-group">
+      <button type="button" class="nav-btn" id="menu-edit-btn" aria-haspopup="true" aria-expanded="false">
+        <span>Edit</span>
+      </button>
+      <div class="dropdown-menu" id="menu-edit-dropdown" hidden>
+        <button type="button" id="action-undo" disabled>Undo (coming soon)</button>
+        <button type="button" id="action-redo" disabled>Redo (coming soon)</button>
         <button type="button" id="action-reset-camera-menu">Reset Kamera</button>
       </div>
     </div>

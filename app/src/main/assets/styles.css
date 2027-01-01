@@ -698,3 +698,29 @@ details.panel-btn {
   gap: 8px;
   margin-top: 2px;
 }
+
+/* ===== Dropdown Import & Edit (satu terbuka, klik di luar tutup) ===== */
+#file-menu-group:hover .dropdown-menu,
+#file-menu-group:focus-within .dropdown-menu,
+#edit-menu-group:hover .dropdown-menu,
+#edit-menu-group:focus-within .dropdown-menu {
+  display: none;
+}
+
+#file-menu-group .dropdown-menu:not([hidden]),
+#edit-menu-group .dropdown-menu:not([hidden]) {
+  display: block;
+}
+
+.dropdown-menu button:disabled {
+  opacity: 0.45;
+  color: #a0a0a6;
+  cursor: not-allowed;
+}
+
+.dropdown-menu button:disabled:hover,
+.dropdown-menu button:disabled:active {
+  background-color: transparent;
+  color: #a0a0a6;
+  transform: none;
+}

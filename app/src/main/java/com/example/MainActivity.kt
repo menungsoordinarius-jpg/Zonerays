@@ -495,6 +495,9 @@ class MainActivity : ComponentActivity() {
                     arrayOf(
                       "model/gltf-binary",
                       "model/gltf+json",
+                      "application/json",
+                      "text/json",
+                      "text/plain",
                       "application/octet-stream",
                       "*/*",
                     ),

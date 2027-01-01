@@ -3,6 +3,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { parseBbmodel } from './bbmodel-loader.js';
 
 // Disable WebView/browser context menu & unwanted selection across the app
 document.addEventListener('contextmenu', (e) => e.preventDefault(), { capture: true });
@@ -25,6 +26,10 @@ const el = {
   menuFileDropdown: document.getElementById('menu-file-dropdown'),
   menuFileGroup: document.getElementById('file-menu-group'),
   actionImportGlb: document.getElementById('action-import-glb'),
+  actionImportBbmodel: document.getElementById('action-import-bbmodel'),
+  editMenuGroup: document.getElementById('edit-menu-group'),
+  menuEditBtn: document.getElementById('menu-edit-btn'),
+  menuEditDropdown: document.getElementById('menu-edit-dropdown'),
   actionResetMenu: document.getElementById('action-reset-camera-menu'),
   btnResetCamera: document.getElementById('btn-reset-camera'),
   viewportImportBtn: document.getElementById('viewport-import-btn'),
@@ -1004,7 +1009,9 @@ function enhanceTextures(material, maxAniso) {
   for (const prop of texProps) {
     const tex = material?.[prop];
     if (tex && tex.isTexture) {
-      tex.anisotropy = Math.min(8, maxAniso);
+      if (tex.magFilter !== THREE.NearestFilter) {
+        tex.anisotropy = Math.min(8, maxAniso);
+      }
       if (prop === 'map' || prop === 'emissiveMap') {
         tex.colorSpace = THREE.SRGBColorSpace;
       }
@@ -1180,7 +1187,55 @@ function loadGlbFile(file) {
   reader.readAsArrayBuffer(file);
 }
 
-function applyLoadedModel(gltf, fileName) {
+function handleSelectedModelFile(file) {
+  if (!file) return;
+  const lower = (file.name || '').toLowerCase();
+  if (lower.endsWith('.bbmodel')) {
+    loadBbmodelFile(file);
+  } else if (lower.endsWith('.glb') || lower.endsWith('.gltf')) {
+    loadGlbFile(file);
+  } else {
+    showToast('Pilih file berformat .glb, .gltf, atau .bbmodel', 'error');
+  }
+}
+
+function loadBbmodelFile(file) {
+  if (!file) return;
+  setLoading(true, `Memuat ${file.name}...`);
+
+  const reader = new FileReader();
+  reader.onerror = () => {
+    setLoading(false);
+    showToast('Gagal membaca file dari perangkat', 'error');
+  };
+
+  reader.onload = async (ev) => {
+    const text = ev.target?.result;
+    if (typeof text !== 'string' || !text.trim()) {
+      setLoading(false);
+      showToast('File .bbmodel kosong atau tidak valid', 'error');
+      return;
+    }
+
+    try {
+      const result = await parseBbmodel(text, file.name);
+      const hasWarnings = result.warnings.length > 0;
+      applyLoadedModel(result, file.name, { silentSuccess: hasWarnings });
+      if (hasWarnings) {
+        showToast(result.warnings.join(' '), 'error');
+      }
+    } catch (err) {
+      console.error(err);
+      showToast(err?.message || 'Format .bbmodel tidak valid atau rusak', 'error');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  reader.readAsText(file);
+}
+
+function applyLoadedModel(gltf, fileName, options = {}) {
   // Dispose previous model
   if (state.modelRoot) {
     clearSelectionBox();
@@ -1199,7 +1254,7 @@ function applyLoadedModel(gltf, fileName) {
     return;
   }
   if (!root.name) {
-    root.name = fileName.replace(/\.(glb|gltf)$/i, '') || 'Root';
+    root.name = fileName.replace(/\.(glb|gltf|bbmodel)$/i, '') || 'Root';
   }
 
   // Wrap inside a clean container so centering doesn't overwrite original child transforms
@@ -1287,7 +1342,9 @@ function applyLoadedModel(gltf, fileName) {
   renderHierarchy();
   renderInspector(null);
 
-  showToast(`Model dimuat: ${fileName}`, 'ok');
+  if (!options.silentSuccess) {
+    showToast(`Model dimuat: ${fileName}`, 'ok');
+  }
 }
 
 // ---------- Hierarchy Panel ----------
@@ -1725,6 +1782,11 @@ function closeFileMenu() {
   el.menuFileBtn.setAttribute('aria-expanded', 'false');
 }
 
+function closeEditMenu() {
+  if (el.menuEditDropdown) el.menuEditDropdown.hidden = true;
+  if (el.menuEditBtn) el.menuEditBtn.setAttribute('aria-expanded', 'false');
+}
+
 function closeSystemMenu() {
   if (el.menuSystemDropdown) el.menuSystemDropdown.hidden = true;
   if (el.systemSubmenu) el.systemSubmenu.hidden = true;
@@ -1736,6 +1798,7 @@ function toggleSystemMenu() {
   if (!el.menuSystemDropdown) return;
   const isOpen = !el.menuSystemDropdown.hidden;
   closeFileMenu();
+  closeEditMenu();
   el.menuSystemDropdown.hidden = isOpen;
   if (isOpen && el.systemSubmenu) {
     el.systemSubmenu.hidden = true;
@@ -1747,12 +1810,31 @@ function toggleSystemMenu() {
 function toggleFileMenu() {
   const isOpen = !el.menuFileDropdown.hidden;
   closeSystemMenu();
+  closeEditMenu();
   el.menuFileDropdown.hidden = isOpen;
   el.menuFileBtn.setAttribute('aria-expanded', String(!isOpen));
 }
 
-function openFilePicker() {
+function toggleEditMenu() {
+  if (!el.menuEditDropdown) return;
+  const isOpen = !el.menuEditDropdown.hidden;
+  closeSystemMenu();
   closeFileMenu();
+  el.menuEditDropdown.hidden = isOpen;
+  el.menuEditBtn?.setAttribute('aria-expanded', String(!isOpen));
+}
+
+function openFilePicker(mode = 'all') {
+  closeFileMenu();
+  closeEditMenu();
+  closeSystemMenu();
+  if (mode === 'bbmodel') {
+    el.fileInput.accept = '.bbmodel,.json';
+  } else if (mode === 'glb') {
+    el.fileInput.accept = '.glb,.gltf';
+  } else {
+    el.fileInput.accept = '.glb,.gltf,.bbmodel';
+  }
   el.fileInput.value = '';
   el.fileInput.click();
 }
@@ -1781,14 +1863,22 @@ el.menuFileBtn.addEventListener('click', (e) => {
   toggleFileMenu();
 });
 
+el.menuEditBtn?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  toggleEditMenu();
+});
+
 document.addEventListener('click', (e) => {
   if (!el.menuFileGroup.contains(e.target)) closeFileMenu();
+  if (el.editMenuGroup && !el.editMenuGroup.contains(e.target)) closeEditMenu();
   if (el.systemMenuGroup && !el.systemMenuGroup.contains(e.target)) closeSystemMenu();
 });
 
-el.actionImportGlb.addEventListener('click', openFilePicker);
-el.viewportImportBtn.addEventListener('click', openFilePicker);
+el.actionImportGlb.addEventListener('click', () => openFilePicker('glb'));
+el.actionImportBbmodel?.addEventListener('click', () => openFilePicker('bbmodel'));
+el.viewportImportBtn.addEventListener('click', () => openFilePicker('all'));
 el.actionResetMenu.addEventListener('click', () => {
+  closeEditMenu();
   closeFileMenu();
   resetCamera();
 });
@@ -1796,7 +1886,7 @@ el.btnResetCamera.addEventListener('click', resetCamera);
 
 el.fileInput.addEventListener('change', (e) => {
   const file = e.target.files?.[0];
-  if (file) loadGlbFile(file);
+  if (file) handleSelectedModelFile(file);
 });
 
 el.toggleGrid.addEventListener('click', () => {
@@ -1984,6 +2074,7 @@ window.addEventListener('keydown', (e) => {
     }
     closeRenderDialog();
     closeFileMenu();
+    closeEditMenu();
     closeSystemMenu();
     selectObject(null);
   }
@@ -2410,7 +2501,7 @@ el.viewportWrap.addEventListener('drop', (e) => {
   dragDepth = 0;
   el.dropOverlay.hidden = true;
   const file = e.dataTransfer?.files?.[0];
-  if (file) loadGlbFile(file);
+  if (file) handleSelectedModelFile(file);
 });
 
 // ---------- Mini Orientation Gizmo Renderer ----------
