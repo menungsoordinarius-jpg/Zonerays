@@ -55,40 +55,10 @@ class UpdateManager(
       )
 
       try {
-        val releaseJson = fetchJsonString(LATEST_RELEASE_URL)
-        val releaseObj = JSONObject(releaseJson)
-        val assets = releaseObj.optJSONArray("assets")
-
-        var versionJsonUrl: String? = null
-        var apkUrl: String? = null
-        var apkSize = -1L
-
-        if (assets != null) {
-          for (i in 0 until assets.length()) {
-            val asset = assets.optJSONObject(i) ?: continue
-            val name = asset.optString("name", "").trim()
-            val url = asset.optString("browser_download_url", "").trim()
-            if (name.equals("version.json", ignoreCase = true)) {
-              versionJsonUrl = url
-            } else if (name.equals("zonerays.apk", ignoreCase = true)) {
-              apkUrl = url
-              apkSize = asset.optLong("size", -1L)
-            }
-          }
-        }
-
-        if (versionJsonUrl.isNullOrBlank()) {
-          emitCheckError("File version.json tidak ditemukan pada rilis terbaru.")
-          return@execute
-        }
-
-        val remoteVersionStr = fetchJsonString(versionJsonUrl)
+        val remoteVersionStr = fetchJsonString(LATEST_VERSION_URL)
         val remoteVersionObj = JSONObject(remoteVersionStr)
         val remoteCode = remoteVersionObj.optInt("versionCode", -1)
-        val remoteName =
-          remoteVersionObj.optString("versionName", "").ifBlank {
-            releaseObj.optString("tag_name", "").removePrefix("v")
-          }
+        val remoteName = remoteVersionObj.optString("versionName", "").trim()
 
         if (remoteCode <= 0 || remoteName.isBlank()) {
           emitCheckError("Format version.json tidak valid.")
@@ -115,24 +85,27 @@ class UpdateManager(
           return@execute
         }
 
-        if (apkUrl.isNullOrBlank()) {
-          emitCheckError("File zonerays.apk tidak ditemukan pada rilis v$remoteName.")
-          return@execute
-        }
+        val apkUrl = LATEST_APK_URL
 
-        // Discard cached .part and .apk if remote release changed (versionCode or size mismatch)
+        // Discard cached .part and .apk if remote release changed (versionCode mismatch)
         val releaseChanged =
-          cachedBefore.latestVersionCode > 0 &&
-            (cachedBefore.latestVersionCode != remoteCode ||
-              (apkSize > 0L && cachedBefore.expectedSize > 0L && cachedBefore.expectedSize != apkSize))
+          cachedBefore.latestVersionCode > 0 && cachedBefore.latestVersionCode != remoteCode
         if (releaseChanged) {
           UpdateStore.discardFilesOnly(context)
         }
 
-        UpdateStore.saveReleaseMeta(context, remoteCode, remoteName, apkUrl, apkSize)
+        // Preserve known expectedSize from previous download response header for the same release
+        val preservedSize =
+          if (!releaseChanged && cachedBefore.latestVersionCode == remoteCode && cachedBefore.expectedSize > 0L) {
+            cachedBefore.expectedSize
+          } else {
+            -1L
+          }
 
-        // Already downloaded completely and matches remote version + size -> ready to install directly
-        if (UpdateStore.verifyCompletedApk(context, cachedFinal, remoteCode, apkSize)) {
+        UpdateStore.saveReleaseMeta(context, remoteCode, remoteName, apkUrl, preservedSize)
+
+        // Already downloaded completely and matches remote version (and size if known) -> ready to install
+        if (UpdateStore.verifyCompletedApk(context, cachedFinal, remoteCode, preservedSize)) {
           UpdateStore.saveProgressState(
             context,
             UpdateStore.STATUS_READY_TO_INSTALL,
@@ -154,20 +127,24 @@ class UpdateManager(
         // Partial download exists for this exact release -> offer resume
         val partSize = if (cachedPart.exists()) cachedPart.length() else 0L
         if (partSize > 0L) {
-          val pct = UpdateStore.computePartialPercent(partSize, apkSize)
+          val pct = UpdateStore.computePartialPercent(partSize, preservedSize)
           UpdateStore.saveProgressState(
             context,
             UpdateStore.STATUS_PAUSED,
-            "Unduhan sebelumnya tersimpan ($pct%).",
+            if (pct > 0) "Unduhan sebelumnya tersimpan ($pct%)." else "Unduhan sebelumnya tersimpan.",
             pct,
             partSize,
-            apkSize,
+            preservedSize,
           )
           UpdateStore.dispatch(
             UpdateStore.buildStatePayload(
               context,
               UpdateStore.STATUS_PAUSED,
-              "Unduhan sebelumnya tersimpan ($pct%). Tekan Lanjutkan.",
+              if (pct > 0) {
+                "Unduhan sebelumnya tersimpan ($pct%). Tekan Lanjutkan."
+              } else {
+                "Unduhan sebelumnya tersimpan. Tekan Lanjutkan."
+              },
             )
           )
           return@execute
@@ -179,7 +156,7 @@ class UpdateManager(
           "Pembaruan tersedia.",
           0,
           0L,
-          apkSize,
+          preservedSize,
         )
         UpdateStore.dispatch(
           UpdateStore.buildStatePayload(
@@ -196,6 +173,8 @@ class UpdateManager(
             "Belum ada rilis tersedia.",
           )
         )
+      } catch (e: HttpRateLimitedException) {
+        emitCheckError("Server sedang membatasi, coba lagi nanti.")
       } catch (e: Exception) {
         // Offline / failure fallback: keep already-downloaded APK ready to install
         if (cachedFinalValid) {
@@ -239,11 +218,14 @@ class UpdateManager(
   }
 
   private fun fetchJsonString(url: String): String {
-    val conn = openTrustedConnection(url, "application/vnd.github+json")
+    val conn = openTrustedConnection(url, "application/json")
     try {
       val code = conn.responseCode
       if (code == HttpURLConnection.HTTP_NOT_FOUND) {
         throw HttpNotFoundException()
+      }
+      if (code == HttpURLConnection.HTTP_FORBIDDEN || code == 429) {
+        throw HttpRateLimitedException()
       }
       if (code !in 200..299) {
         throw IllegalStateException("Gagal memuat data rilis (HTTP $code).")
@@ -296,9 +278,7 @@ class UpdateManager(
   private fun isTrustedGithubUrl(url: URL): Boolean {
     if (!url.protocol.equals("https", ignoreCase = true)) return false
     val host = url.host.lowercase(Locale.US)
-    return host == "api.github.com" ||
-      host == "github.com" ||
-      host.endsWith(".githubusercontent.com")
+    return host == "github.com" || host.endsWith(".githubusercontent.com")
   }
 
   private fun isNetworkError(e: Exception): Boolean {
@@ -312,9 +292,13 @@ class UpdateManager(
 
   private class HttpNotFoundException : Exception()
 
+  private class HttpRateLimitedException : Exception()
+
   companion object {
-    const val LATEST_RELEASE_URL =
-      "https://api.github.com/repos/menungsoordinarius-jpg/Zonerays/releases/latest"
+    const val LATEST_VERSION_URL =
+      "https://github.com/menungsoordinarius-jpg/Zonerays/releases/latest/download/version.json"
+    const val LATEST_APK_URL =
+      "https://github.com/menungsoordinarius-jpg/Zonerays/releases/latest/download/zonerays.apk"
     private const val MAX_REDIRECTS = 5
   }
 }

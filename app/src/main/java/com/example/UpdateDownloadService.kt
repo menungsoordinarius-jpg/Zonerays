@@ -220,6 +220,9 @@ class UpdateDownloadService : Service() {
             totalBytes = conn.contentLengthLong
           }
         }
+        HttpURLConnection.HTTP_FORBIDDEN, 429 -> {
+          throw IllegalStateException("Server sedang membatasi, coba lagi nanti.")
+        }
         else -> {
           throw IllegalStateException("Server mengembalikan HTTP $code.")
         }
@@ -454,9 +457,7 @@ class UpdateDownloadService : Service() {
   private fun isTrustedGithubUrl(url: URL): Boolean {
     if (!url.protocol.equals("https", ignoreCase = true)) return false
     val host = url.host.lowercase(Locale.US)
-    return host == "api.github.com" ||
-      host == "github.com" ||
-      host.endsWith(".githubusercontent.com")
+    return host == "github.com" || host.endsWith(".githubusercontent.com")
   }
 
   private fun isNetworkError(e: Exception): Boolean {
