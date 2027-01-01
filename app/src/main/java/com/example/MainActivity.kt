@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.Settings
 import android.util.Base64
 import android.view.View
 import android.view.ViewGroup
@@ -28,6 +29,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -44,11 +46,33 @@ class MainActivity : ComponentActivity() {
 
   private lateinit var webView: WebView
   private lateinit var assetLoader: WebViewAssetLoader
+  private lateinit var updateManager: UpdateManager
   private var filePathCallback: ValueCallback<Array<Uri>>? = null
   private val ioExecutor = Executors.newSingleThreadExecutor()
 
   @Volatile private var pendingPngBytes: ByteArray? = null
   @Volatile private var pendingPngFileName: String? = null
+  @Volatile private var pendingInstallFile: File? = null
+  @Volatile private var lastKnownLatestVersionName: String = ""
+  @Volatile private var lastKnownLatestVersionCode: Int = 0
+
+  private val installPermissionLauncher =
+    registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+      val apkFile = pendingInstallFile
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+        notifyWebUpdateEvent(
+          JSONObject()
+            .put("status", "permission_required")
+            .put("message", "Izin instalasi belum diberikan. Aktifkan izin lalu tekan Coba lagi.")
+            .put("currentVersionName", BuildConfig.VERSION_NAME)
+            .put("currentVersionCode", BuildConfig.VERSION_CODE)
+            .put("latestVersionName", lastKnownLatestVersionName)
+            .put("latestVersionCode", lastKnownLatestVersionCode)
+        )
+      } else if (apkFile != null && apkFile.exists()) {
+        launchInstallerIntent(apkFile)
+      }
+    }
 
   private val storagePermissionLauncher =
     registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -132,6 +156,45 @@ class MainActivity : ComponentActivity() {
           }
         }
       }
+    }
+
+    @JavascriptInterface
+    fun getAppVersionJson(): String {
+      return updateManager.currentVersionJson()
+    }
+
+    @JavascriptInterface
+    fun checkForUpdate() {
+      updateManager.checkForUpdate()
+    }
+
+    @JavascriptInterface
+    fun downloadUpdate() {
+      updateManager.downloadUpdate()
+    }
+
+    @JavascriptInterface
+    fun cancelUpdate() {
+      updateManager.cancelUpdate()
+    }
+
+    @JavascriptInterface
+    fun installPendingApk() {
+      val cachedApk = File(cacheDir, "updates/zonerays.apk")
+      val target = pendingInstallFile?.takeIf { it.exists() } ?: cachedApk.takeIf { it.exists() }
+      if (target == null) {
+        notifyWebUpdateEvent(
+          JSONObject()
+            .put("status", "error")
+            .put("message", "File APK pembaruan tidak ditemukan. Silakan unduh ulang.")
+            .put("currentVersionName", BuildConfig.VERSION_NAME)
+            .put("currentVersionCode", BuildConfig.VERSION_CODE)
+            .put("latestVersionName", lastKnownLatestVersionName)
+            .put("latestVersionCode", lastKnownLatestVersionCode)
+        )
+        return
+      }
+      runOnUiThread { installApk(target) }
     }
   }
 
@@ -243,6 +306,98 @@ class MainActivity : ComponentActivity() {
     }
   }
 
+  private fun notifyWebUpdateEvent(payload: JSONObject) {
+    val latestName = payload.optString("latestVersionName", "")
+    val latestCode = payload.optInt("latestVersionCode", 0)
+    if (latestName.isNotBlank()) lastKnownLatestVersionName = latestName
+    if (latestCode > 0) lastKnownLatestVersionCode = latestCode
+    val jsonStr = payload.toString()
+    runOnUiThread {
+      if (::webView.isInitialized && !isDestroyed && !isFinishing) {
+        webView.evaluateJavascript(
+          "window.onZoneraysUpdateEvent && window.onZoneraysUpdateEvent($jsonStr);",
+          null,
+        )
+      }
+    }
+  }
+
+  private fun handleInstallReady(apkFile: File) {
+    pendingInstallFile = apkFile
+    runOnUiThread { installApk(apkFile) }
+  }
+
+  private fun installApk(apkFile: File) {
+    if (!apkFile.exists()) {
+      notifyWebUpdateEvent(
+        JSONObject()
+          .put("status", "error")
+          .put("message", "File APK tidak ditemukan.")
+          .put("currentVersionName", BuildConfig.VERSION_NAME)
+          .put("currentVersionCode", BuildConfig.VERSION_CODE)
+          .put("latestVersionName", lastKnownLatestVersionName)
+          .put("latestVersionCode", lastKnownLatestVersionCode)
+      )
+      return
+    }
+
+    pendingInstallFile = apkFile
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+      notifyWebUpdateEvent(
+        JSONObject()
+          .put("status", "permission_required")
+          .put("message", "Izinkan aplikasi memasang paket dari sumber ini, lalu kembali ke aplikasi.")
+          .put("currentVersionName", BuildConfig.VERSION_NAME)
+          .put("currentVersionCode", BuildConfig.VERSION_CODE)
+          .put("latestVersionName", lastKnownLatestVersionName)
+          .put("latestVersionCode", lastKnownLatestVersionCode)
+      )
+      val settingsIntent =
+        Intent(
+          Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+          Uri.parse("package:$packageName"),
+        )
+      try {
+        installPermissionLauncher.launch(settingsIntent)
+      } catch (_: ActivityNotFoundException) {
+        notifyWebUpdateEvent(
+          JSONObject()
+            .put("status", "error")
+            .put("message", "Tidak dapat membuka pengaturan izin instalasi.")
+            .put("currentVersionName", BuildConfig.VERSION_NAME)
+            .put("currentVersionCode", BuildConfig.VERSION_CODE)
+        )
+      }
+      return
+    }
+
+    launchInstallerIntent(apkFile)
+  }
+
+  private fun launchInstallerIntent(apkFile: File) {
+    try {
+      val apkUri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apkFile)
+      val installIntent =
+        Intent(Intent.ACTION_VIEW).apply {
+          setDataAndType(apkUri, "application/vnd.android.package-archive")
+          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+      startActivity(installIntent)
+    } catch (e: Exception) {
+      notifyWebUpdateEvent(
+        JSONObject()
+          .put("status", "error")
+          .put("message", "Gagal membuka pemasang APK: ${e.message ?: "error"}")
+          .put("currentVersionName", BuildConfig.VERSION_NAME)
+          .put("currentVersionCode", BuildConfig.VERSION_CODE)
+          .put("latestVersionName", lastKnownLatestVersionName)
+          .put("latestVersionCode", lastKnownLatestVersionCode)
+      )
+    }
+  }
+
   @SuppressLint("SetJavaScriptEnabled")
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -258,6 +413,8 @@ class MainActivity : ComponentActivity() {
     }
 
     WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
+
+    updateManager = UpdateManager(applicationContext, ::notifyWebUpdateEvent, ::handleInstallReady)
 
     assetLoader =
       WebViewAssetLoader.Builder()
@@ -393,6 +550,10 @@ class MainActivity : ComponentActivity() {
   override fun onDestroy() {
     pendingPngBytes = null
     pendingPngFileName = null
+    pendingInstallFile = null
+    if (::updateManager.isInitialized) {
+      updateManager.shutdown()
+    }
     ioExecutor.shutdownNow()
     filePathCallback?.onReceiveValue(null)
     filePathCallback = null

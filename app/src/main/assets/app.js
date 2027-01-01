@@ -14,6 +14,13 @@ document.addEventListener('selectstart', (e) => {
 // ---------- DOM References ----------
 const el = {
   fileInput: document.getElementById('glb-file-input'),
+  systemMenuGroup: document.getElementById('system-menu-group'),
+  menuSystemBtn: document.getElementById('menu-system-btn'),
+  menuSystemDropdown: document.getElementById('menu-system-dropdown'),
+  systemSubmenuGroup: document.getElementById('system-submenu-group'),
+  systemSubmenuBtn: document.getElementById('system-submenu-btn'),
+  systemSubmenu: document.getElementById('system-submenu'),
+  actionCheckUpdate: document.getElementById('action-check-update'),
   menuFileBtn: document.getElementById('menu-file-btn'),
   menuFileDropdown: document.getElementById('menu-file-dropdown'),
   menuFileGroup: document.getElementById('file-menu-group'),
@@ -95,6 +102,17 @@ const el = {
   renderBgButtons: Array.from(document.querySelectorAll('[data-render-bg]')),
   renderCancelBtn: document.getElementById('render-cancel-btn'),
   renderConfirmBtn: document.getElementById('render-confirm-btn'),
+  // Update Dialog
+  updateDialogOverlay: document.getElementById('update-dialog-overlay'),
+  updateCurrentVer: document.getElementById('update-current-ver'),
+  updateLatestVer: document.getElementById('update-latest-ver'),
+  updateStatusText: document.getElementById('update-status-text'),
+  updateProgressWrap: document.getElementById('update-progress-wrap'),
+  updateProgressFill: document.getElementById('update-progress-fill'),
+  updateProgressPct: document.getElementById('update-progress-pct'),
+  updateCancelBtn: document.getElementById('update-cancel-btn'),
+  updateRetryBtn: document.getElementById('update-retry-btn'),
+  updateDownloadBtn: document.getElementById('update-download-btn'),
 };
 
 // ---------- Three.js Scene Setup ----------
@@ -1707,8 +1725,28 @@ function closeFileMenu() {
   el.menuFileBtn.setAttribute('aria-expanded', 'false');
 }
 
+function closeSystemMenu() {
+  if (el.menuSystemDropdown) el.menuSystemDropdown.hidden = true;
+  if (el.systemSubmenu) el.systemSubmenu.hidden = true;
+  if (el.menuSystemBtn) el.menuSystemBtn.setAttribute('aria-expanded', 'false');
+  if (el.systemSubmenuBtn) el.systemSubmenuBtn.setAttribute('aria-expanded', 'false');
+}
+
+function toggleSystemMenu() {
+  if (!el.menuSystemDropdown) return;
+  const isOpen = !el.menuSystemDropdown.hidden;
+  closeFileMenu();
+  el.menuSystemDropdown.hidden = isOpen;
+  if (isOpen && el.systemSubmenu) {
+    el.systemSubmenu.hidden = true;
+    el.systemSubmenuBtn?.setAttribute('aria-expanded', 'false');
+  }
+  el.menuSystemBtn?.setAttribute('aria-expanded', String(!isOpen));
+}
+
 function toggleFileMenu() {
   const isOpen = !el.menuFileDropdown.hidden;
+  closeSystemMenu();
   el.menuFileDropdown.hidden = isOpen;
   el.menuFileBtn.setAttribute('aria-expanded', String(!isOpen));
 }
@@ -1719,6 +1757,25 @@ function openFilePicker() {
   el.fileInput.click();
 }
 
+el.menuSystemBtn?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  toggleSystemMenu();
+});
+
+el.systemSubmenuBtn?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (!el.systemSubmenu) return;
+  const isOpen = !el.systemSubmenu.hidden;
+  el.systemSubmenu.hidden = isOpen;
+  el.systemSubmenuBtn.setAttribute('aria-expanded', String(!isOpen));
+});
+
+el.systemSubmenuGroup?.addEventListener('pointerenter', (e) => {
+  if (e.pointerType !== 'mouse' || !el.systemSubmenu || el.menuSystemDropdown?.hidden) return;
+  el.systemSubmenu.hidden = false;
+  el.systemSubmenuBtn?.setAttribute('aria-expanded', 'true');
+});
+
 el.menuFileBtn.addEventListener('click', (e) => {
   e.stopPropagation();
   toggleFileMenu();
@@ -1726,6 +1783,7 @@ el.menuFileBtn.addEventListener('click', (e) => {
 
 document.addEventListener('click', (e) => {
   if (!el.menuFileGroup.contains(e.target)) closeFileMenu();
+  if (el.systemMenuGroup && !el.systemMenuGroup.contains(e.target)) closeSystemMenu();
 });
 
 el.actionImportGlb.addEventListener('click', openFilePicker);
@@ -1921,8 +1979,12 @@ window.addEventListener('keydown', (e) => {
   } else if (e.key.toLowerCase() === 'w') {
     el.toggleWireframe.click();
   } else if (e.key === 'Escape') {
+    if (el.updateDialogOverlay && !el.updateDialogOverlay.hidden) {
+      if (!updateDialogState.downloading) closeUpdateDialog();
+    }
     closeRenderDialog();
     closeFileMenu();
+    closeSystemMenu();
     selectObject(null);
   }
 });
@@ -2099,6 +2161,234 @@ el.renderBgButtons.forEach((btn) => {
 el.renderConfirmBtn?.addEventListener('click', () => {
   closeRenderDialog();
   renderSceneToPng(renderDialogState.width, renderDialogState.height, renderDialogState.bgMode);
+});
+
+// ---------- Update Dalam Aplikasi ----------
+const updateDialogState = {
+  downloading: false,
+  retryMode: 'check', // 'check' | 'download' | 'install'
+  hasLatest: false,
+  currentText: '-',
+  latestText: '-',
+};
+
+function formatVersionLabel(name, code) {
+  if (!name) return '-';
+  return code > 0 ? `v${name} (${code})` : `v${name}`;
+}
+
+function readCurrentAppVersion() {
+  try {
+    if (window.ZoneraysBridge && typeof window.ZoneraysBridge.getAppVersionJson === 'function') {
+      const parsed = JSON.parse(window.ZoneraysBridge.getAppVersionJson());
+      return formatVersionLabel(parsed.versionName, Number(parsed.versionCode || 0));
+    }
+  } catch (err) {
+    console.error(err);
+  }
+  return '-';
+}
+
+function setUpdateProgress(percent) {
+  const safePct = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
+  if (el.updateProgressFill) el.updateProgressFill.style.width = `${safePct}%`;
+  if (el.updateProgressPct) el.updateProgressPct.textContent = `${safePct}%`;
+}
+
+function setUpdateStatus(message, tone = '') {
+  if (!el.updateStatusText) return;
+  el.updateStatusText.textContent = message;
+  el.updateStatusText.classList.toggle('is-error', tone === 'error');
+  el.updateStatusText.classList.toggle('is-ok', tone === 'ok');
+}
+
+function openUpdateDialog() {
+  closeSystemMenu();
+  if (document.activeElement instanceof HTMLElement) {
+    document.activeElement.blur();
+  }
+  if (!el.updateDialogOverlay) return;
+
+  updateDialogState.currentText = readCurrentAppVersion();
+  if (el.updateCurrentVer) el.updateCurrentVer.textContent = updateDialogState.currentText;
+  el.updateDialogOverlay.hidden = false;
+
+  if (!updateDialogState.downloading) {
+    updateDialogState.hasLatest = false;
+    updateDialogState.latestText = '-';
+    if (el.updateLatestVer) el.updateLatestVer.textContent = '-';
+    if (el.updateProgressWrap) el.updateProgressWrap.hidden = true;
+    setUpdateProgress(0);
+    triggerCheckForUpdate();
+  }
+}
+
+function closeUpdateDialog() {
+  if (el.updateDialogOverlay) el.updateDialogOverlay.hidden = true;
+}
+
+function triggerCheckForUpdate() {
+  updateDialogState.downloading = false;
+  updateDialogState.retryMode = 'check';
+  if (el.updateProgressWrap) el.updateProgressWrap.hidden = true;
+  if (el.updateDownloadBtn) el.updateDownloadBtn.hidden = true;
+  if (el.updateRetryBtn) el.updateRetryBtn.hidden = true;
+  if (el.updateCancelBtn) el.updateCancelBtn.textContent = 'Batal';
+
+  if (window.ZoneraysBridge && typeof window.ZoneraysBridge.checkForUpdate === 'function') {
+    setUpdateStatus('Memeriksa pembaruan...');
+    window.ZoneraysBridge.checkForUpdate();
+  } else {
+    setUpdateStatus('Fitur update hanya tersedia pada aplikasi Android.', 'error');
+  }
+}
+
+function triggerDownloadUpdate() {
+  if (window.ZoneraysBridge && typeof window.ZoneraysBridge.downloadUpdate === 'function') {
+    updateDialogState.downloading = true;
+    updateDialogState.retryMode = 'download';
+    setUpdateProgress(0);
+    if (el.updateProgressWrap) el.updateProgressWrap.hidden = false;
+    if (el.updateDownloadBtn) el.updateDownloadBtn.hidden = true;
+    if (el.updateRetryBtn) el.updateRetryBtn.hidden = true;
+    if (el.updateCancelBtn) el.updateCancelBtn.textContent = 'Batal';
+    setUpdateStatus('Mengunduh pembaruan...');
+    window.ZoneraysBridge.downloadUpdate();
+  } else {
+    setUpdateStatus('Fitur unduh hanya tersedia pada aplikasi Android.', 'error');
+  }
+}
+
+window.onZoneraysUpdateEvent = (evt) => {
+  if (!evt || !el.updateDialogOverlay) return;
+
+  if (evt.currentVersionName) {
+    updateDialogState.currentText = formatVersionLabel(
+      evt.currentVersionName,
+      Number(evt.currentVersionCode || 0),
+    );
+    if (el.updateCurrentVer) el.updateCurrentVer.textContent = updateDialogState.currentText;
+  }
+
+  if (evt.latestVersionName) {
+    updateDialogState.hasLatest = true;
+    updateDialogState.latestText = formatVersionLabel(
+      evt.latestVersionName,
+      Number(evt.latestVersionCode || 0),
+    );
+    if (el.updateLatestVer) el.updateLatestVer.textContent = updateDialogState.latestText;
+  }
+
+  const status = evt.status;
+  const msg = evt.message || '';
+
+  if (status === 'checking') {
+    updateDialogState.downloading = false;
+    if (el.updateProgressWrap) el.updateProgressWrap.hidden = true;
+    if (el.updateDownloadBtn) el.updateDownloadBtn.hidden = true;
+    if (el.updateRetryBtn) el.updateRetryBtn.hidden = true;
+    setUpdateStatus(msg || 'Memeriksa pembaruan...');
+  } else if (status === 'uptodate') {
+    updateDialogState.downloading = false;
+    if (el.updateProgressWrap) el.updateProgressWrap.hidden = true;
+    if (el.updateDownloadBtn) el.updateDownloadBtn.hidden = true;
+    if (el.updateRetryBtn) el.updateRetryBtn.hidden = true;
+    if (!evt.latestVersionName && el.updateLatestVer) {
+      el.updateLatestVer.textContent = updateDialogState.currentText;
+    }
+    setUpdateStatus(msg || 'Aplikasi sudah versi terbaru.', 'ok');
+  } else if (status === 'available') {
+    updateDialogState.downloading = false;
+    updateDialogState.retryMode = 'download';
+    if (el.updateProgressWrap) el.updateProgressWrap.hidden = true;
+    if (el.updateDownloadBtn) {
+      el.updateDownloadBtn.hidden = false;
+      el.updateDownloadBtn.disabled = false;
+    }
+    if (el.updateRetryBtn) el.updateRetryBtn.hidden = true;
+    setUpdateStatus(msg || 'Pembaruan tersedia.');
+  } else if (status === 'downloading') {
+    updateDialogState.downloading = true;
+    updateDialogState.retryMode = 'download';
+    if (el.updateProgressWrap) el.updateProgressWrap.hidden = false;
+    setUpdateProgress(evt.percent ?? 0);
+    if (el.updateDownloadBtn) el.updateDownloadBtn.hidden = true;
+    if (el.updateRetryBtn) el.updateRetryBtn.hidden = true;
+    setUpdateStatus(msg || 'Mengunduh pembaruan...');
+  } else if (status === 'downloaded') {
+    updateDialogState.downloading = false;
+    updateDialogState.retryMode = 'install';
+    if (el.updateProgressWrap) el.updateProgressWrap.hidden = false;
+    setUpdateProgress(100);
+    if (el.updateDownloadBtn) el.updateDownloadBtn.hidden = true;
+    if (el.updateRetryBtn) el.updateRetryBtn.hidden = false;
+    setUpdateStatus(msg || 'Unduhan selesai. Membuka pemasang...', 'ok');
+  } else if (status === 'cancelled') {
+    updateDialogState.downloading = false;
+    updateDialogState.retryMode = updateDialogState.hasLatest ? 'download' : 'check';
+    if (el.updateProgressWrap) el.updateProgressWrap.hidden = true;
+    if (el.updateDownloadBtn) el.updateDownloadBtn.hidden = !updateDialogState.hasLatest;
+    if (el.updateRetryBtn) el.updateRetryBtn.hidden = false;
+    setUpdateStatus(msg || 'Unduhan dibatalkan.');
+  } else if (status === 'permission_required') {
+    updateDialogState.downloading = false;
+    updateDialogState.retryMode = 'install';
+    if (el.updateProgressWrap) el.updateProgressWrap.hidden = false;
+    setUpdateProgress(100);
+    if (el.updateDownloadBtn) el.updateDownloadBtn.hidden = true;
+    if (el.updateRetryBtn) el.updateRetryBtn.hidden = false;
+    setUpdateStatus(msg || 'Izinkan pemasangan dari sumber ini, lalu tekan Coba lagi.', 'error');
+  } else if (status === 'error') {
+    const wasDownloading = updateDialogState.downloading;
+    updateDialogState.downloading = false;
+    if (wasDownloading && updateDialogState.hasLatest) {
+      updateDialogState.retryMode = 'download';
+    } else if (updateDialogState.retryMode !== 'install') {
+      updateDialogState.retryMode = updateDialogState.hasLatest ? 'download' : 'check';
+    }
+    if (el.updateDownloadBtn) el.updateDownloadBtn.hidden = true;
+    if (el.updateRetryBtn) el.updateRetryBtn.hidden = false;
+    setUpdateStatus(msg || 'Terjadi kesalahan saat memeriksa pembaruan.', 'error');
+  }
+};
+
+el.actionCheckUpdate?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  openUpdateDialog();
+});
+
+el.updateDownloadBtn?.addEventListener('click', () => {
+  triggerDownloadUpdate();
+});
+
+el.updateRetryBtn?.addEventListener('click', () => {
+  if (updateDialogState.retryMode === 'install') {
+    if (window.ZoneraysBridge && typeof window.ZoneraysBridge.installPendingApk === 'function') {
+      window.ZoneraysBridge.installPendingApk();
+    } else {
+      triggerCheckForUpdate();
+    }
+  } else if (updateDialogState.retryMode === 'download') {
+    triggerDownloadUpdate();
+  } else {
+    triggerCheckForUpdate();
+  }
+});
+
+el.updateCancelBtn?.addEventListener('click', () => {
+  if (updateDialogState.downloading) {
+    if (window.ZoneraysBridge && typeof window.ZoneraysBridge.cancelUpdate === 'function') {
+      window.ZoneraysBridge.cancelUpdate();
+    }
+  } else {
+    closeUpdateDialog();
+  }
+});
+
+el.updateDialogOverlay?.addEventListener('click', (e) => {
+  if (e.target === el.updateDialogOverlay && !updateDialogState.downloading) {
+    closeUpdateDialog();
+  }
 });
 
 // Drag-and-drop GLB onto viewport

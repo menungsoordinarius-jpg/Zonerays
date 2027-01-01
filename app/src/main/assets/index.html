@@ -15,6 +15,23 @@
   <input type="file" id="glb-file-input" accept=".glb,.gltf" hidden>
   <div id="app">
   <div class="navbar">
+    <div class="dropdown system-menu-group" id="system-menu-group">
+      <button type="button" class="nav-btn nav-brand-btn" id="menu-system-btn" aria-haspopup="true" aria-expanded="false" title="Sistem">
+        <img src="./app-icon.png" alt="Zonerays" class="nav-app-icon">
+      </button>
+      <div class="dropdown-menu system-dropdown" id="menu-system-dropdown" hidden>
+        <div class="dropdown-submenu-group" id="system-submenu-group">
+          <button type="button" class="dropdown-submenu-trigger" id="system-submenu-btn" aria-haspopup="true" aria-expanded="false">
+            <span>Sistem</span>
+            <span class="dropdown-submenu-arrow">›</span>
+          </button>
+          <div class="dropdown-submenu" id="system-submenu" hidden>
+            <button type="button" id="action-check-update">Update</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <div class="dropdown" id="file-menu-group">
       <button type="button" class="nav-btn" id="menu-file-btn">
         <span>Import</span>
@@ -218,6 +235,38 @@
       <div class="render-dialog-actions">
         <button type="button" id="render-cancel-btn" class="render-btn">Batal</button>
         <button type="button" id="render-confirm-btn" class="render-btn is-primary">Render</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="update-dialog-overlay" class="update-dialog-overlay" hidden>
+    <div class="update-dialog" role="dialog" aria-modal="true" aria-labelledby="update-dialog-title">
+      <div class="update-dialog-title" id="update-dialog-title">Update Aplikasi</div>
+
+      <div class="update-version-list">
+        <div class="update-row">
+          <span class="update-label">Versi sekarang</span>
+          <span class="update-value" id="update-current-ver">-</span>
+        </div>
+        <div class="update-row">
+          <span class="update-label">Versi baru</span>
+          <span class="update-value" id="update-latest-ver">-</span>
+        </div>
+      </div>
+
+      <div class="update-status" id="update-status-text">Memeriksa pembaruan...</div>
+
+      <div class="update-progress-wrap" id="update-progress-wrap" hidden>
+        <div class="update-progress-track">
+          <div class="update-progress-fill" id="update-progress-fill"></div>
+        </div>
+        <span class="update-progress-pct" id="update-progress-pct">0%</span>
+      </div>
+
+      <div class="update-dialog-actions">
+        <button type="button" id="update-cancel-btn" class="render-btn">Batal</button>
+        <button type="button" id="update-retry-btn" class="render-btn" hidden>Coba lagi</button>
+        <button type="button" id="update-download-btn" class="render-btn is-primary" hidden>Unduh</button>
       </div>
     </div>
   </div>

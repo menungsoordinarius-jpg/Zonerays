@@ -37,22 +37,13 @@ jobs:
             exit 1
           fi
 
-      - name: Buat keystore jika belum ada
+      - name: Pastikan keystore tersedia
         run: |
-          if [ -f "$KS_FILE" ]; then
-            echo "Keystore sudah ada, tidak dibuat lagi"
-          else
-            mkdir -p "$(dirname "$KS_FILE")"
-            keytool -genkeypair -keystore "$KS_FILE" -storetype PKCS12 \
-              -alias "$KS_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass:env KS_PASS -keypass:env KS_PASS \
-              -dname "CN=user1"
-            git config user.name "github-actions[bot]"
-            git config user.email "github-actions[bot]@users.noreply.github.com"
-            git add -f "$KS_FILE"
-            git commit -m "Tambah keystore"
-            git push
+          if [ ! -f "$KS_FILE" ]; then
+            echo "Keystore $KS_FILE tidak ditemukan. Jangan buat keystore baru."
+            exit 1
           fi
+          echo "Keystore ditemukan: $KS_FILE"
 
       - name: Build APK
         run: |
@@ -73,15 +64,57 @@ jobs:
         run: |
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
           mkdir -p hasil
+          signed_apk=""
           for apk in app/build/outputs/apk/release/*.apk; do
             nama=$(basename "$apk" .apk)
             nama=${nama%-unsigned}
             "$BT/zipalign" -f -p 4 "$apk" "hasil/$nama.apk"
             "$BT/apksigner" sign --ks "$KS_FILE" --ks-key-alias "$KS_ALIAS" \
               --ks-pass env:KS_PASS --key-pass env:KS_PASS "hasil/$nama.apk"
+            signed_apk="hasil/$nama.apk"
           done
+          if [ -z "$signed_apk" ] || [ ! -f "$signed_apk" ]; then
+            echo "APK hasil build tidak ditemukan"
+            exit 1
+          fi
+          if [ "$signed_apk" != "hasil/zonerays.apk" ]; then
+            cp -f "$signed_apk" hasil/zonerays.apk
+          fi
+
+      - name: Buat version.json
+        run: |
+          VERSION_CODE=$(grep -E '^[[:space:]]*versionCode[[:space:]]*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*=[[:space:]]*([0-9]+).*/\1/')
+          VERSION_NAME=$(grep -E '^[[:space:]]*versionName[[:space:]]*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*=[[:space:]]*"([^"]+)".*/\1/')
+          if [ -z "$VERSION_CODE" ] || [ -z "$VERSION_NAME" ]; then
+            echo "Gagal membaca versionCode atau versionName dari app/build.gradle.kts"
+            exit 1
+          fi
+          cat <<EOF > hasil/version.json
+          {
+            "versionCode": $VERSION_CODE,
+            "versionName": "$VERSION_NAME"
+          }
+          EOF
+          echo "VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
+          echo "VERSION_CODE=$VERSION_CODE" >> "$GITHUB_ENV"
+          cat hasil/version.json
+
+      - name: Buat GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${VERSION_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" hasil/zonerays.apk hasil/version.json --clobber
+          else
+            gh release create "$TAG" hasil/zonerays.apk hasil/version.json \
+              --title "Zonerays $TAG" \
+              --notes "Rilis otomatis Zonerays $TAG (versionCode $VERSION_CODE)"
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
           name: apk-release
-          path: hasil/*.apk
+          path: |
+            hasil/zonerays.apk
+            hasil/version.json

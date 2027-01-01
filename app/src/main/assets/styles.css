@@ -530,3 +530,171 @@ details.panel-btn {
   cursor: not-allowed;
 }
 
+/* ===== Menu Sistem & Dialog Update ===== */
+.system-menu-group {
+  margin-left: 6px;
+}
+
+.nav-brand-btn {
+  padding: 0 8px;
+  gap: 0;
+}
+
+.nav-app-icon {
+  width: clamp(24px, 3.2vh, 30px);
+  height: clamp(24px, 3.2vh, 30px);
+  border-radius: 6px;
+  display: block;
+  object-fit: cover;
+  flex-shrink: 0;
+}
+
+.system-menu-group:hover .system-dropdown,
+.system-menu-group:focus-within .system-dropdown {
+  display: none;
+}
+
+.system-menu-group .system-dropdown:not([hidden]) {
+  display: block;
+  overflow: visible;
+  min-width: 150px;
+}
+
+.dropdown-submenu-group {
+  position: relative;
+}
+
+.dropdown-menu .dropdown-submenu-trigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.dropdown-submenu-arrow {
+  color: #aaa;
+  font-size: 16px;
+  line-height: 1;
+}
+
+.dropdown-submenu {
+  position: absolute;
+  top: -4px;
+  left: 100%;
+  margin-left: 2px;
+  min-width: 140px;
+  background-color: #242427;
+  border: 1px solid #444;
+  border-radius: 6px;
+  padding: 4px 0;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+  z-index: 10001;
+}
+
+.update-dialog-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 10002;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.55);
+}
+
+.update-dialog {
+  width: min(320px, calc(100vw - 32px));
+  background: #242427;
+  border: 1px solid #444;
+  border-radius: 10px;
+  padding: 14px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  color: #ddd;
+  font: 13px sans-serif;
+}
+
+.update-dialog-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #fff;
+}
+
+.update-version-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #303030;
+  border: 1px solid #3e3e42;
+}
+
+.update-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+}
+
+.update-label {
+  color: #bbb;
+}
+
+.update-value {
+  color: #fff;
+  font-weight: 600;
+}
+
+.update-status {
+  font-size: 12px;
+  line-height: 1.4;
+  color: #ccc;
+}
+
+.update-status.is-error {
+  color: #f87171;
+}
+
+.update-status.is-ok {
+  color: #86efac;
+}
+
+.update-progress-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.update-progress-track {
+  flex: 1;
+  height: 8px;
+  border-radius: 999px;
+  background: #303030;
+  border: 1px solid #444;
+  overflow: hidden;
+}
+
+.update-progress-fill {
+  width: 0%;
+  height: 100%;
+  background: #334d80;
+  transition: width 0.15s linear;
+}
+
+.update-progress-pct {
+  min-width: 36px;
+  text-align: right;
+  font-size: 12px;
+  color: #ddd;
+  font-variant-numeric: tabular-nums;
+}
+
+.update-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 2px;
+}
