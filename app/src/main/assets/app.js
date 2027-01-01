@@ -44,6 +44,7 @@ const el = {
   toggleGrid: document.getElementById('toggle-grid'),
   toggleTextures: document.getElementById('toggle-textures'),
   toggleWireframe: document.getElementById('toggle-wireframe'),
+  toolMove: document.getElementById('tool-move'),
   cycleLighting: document.getElementById('cycle-lighting'),
   lightingLabel: document.getElementById('lighting-label'),
   toggleLeftPanel: document.getElementById('toggle-left-panel'),
@@ -173,17 +174,28 @@ transformHelper.name = '__zonerays_transform_helper__';
 scene.add(transformHelper);
 
 let isDraggingTransform = false;
+let lastGizmoDragEndTime = 0;
 transformControls.addEventListener('dragging-changed', (event) => {
   isDraggingTransform = Boolean(event.value);
   controls.enabled = !isDraggingTransform;
+  if (isDraggingTransform) {
+    downInfo = null;
+  } else {
+    lastGizmoDragEndTime = performance.now();
+  }
 });
 transformControls.addEventListener('mouseDown', () => {
   isDraggingTransform = true;
   controls.enabled = false;
+  downInfo = null;
 });
 transformControls.addEventListener('mouseUp', () => {
   isDraggingTransform = false;
   controls.enabled = true;
+  lastGizmoDragEndTime = performance.now();
+  if (state.moveToolEnabled && state.selectedUuid && lightingState.shadows.enabled) {
+    refreshModelBoundsForShadows();
+  }
 });
 
 // Offline PBR Environment for vivid metallic/roughness GLB textures
@@ -496,6 +508,7 @@ const state = {
   texturesEnabled: true,
   wireframeEnabled: false,
   gridVisible: true,
+  moveToolEnabled: false,
   homeCameraPos: DEFAULT_CAM_POS.clone(),
   homeTarget: DEFAULT_TARGET.clone(),
   searchQuery: '',
@@ -679,20 +692,40 @@ function getSelectedPointLight() {
   return lightingState.pointLights.find((p) => p.id === lightingState.selectedPointLightId) || null;
 }
 
+function isPointLightTabActive() {
+  const panel1 = document.getElementById('panel-1');
+  return Boolean(
+    state.activeRightTab === 'lighting' &&
+      panel1 &&
+      panel1.classList.contains('is-open'),
+  );
+}
+
+function getSelectedSceneObject() {
+  return state.selectedUuid ? state.nodeMap.get(state.selectedUuid) || null : null;
+}
+
 function syncTransformAttachment() {
-  const sel = getSelectedPointLight();
-  const shouldAttach = sel && state.activeRightTab === 'lighting';
+  const selLight = getSelectedPointLight();
+  const attachLight = Boolean(selLight && isPointLightTabActive());
+  const selObj = getSelectedSceneObject();
+  const attachObject = Boolean(!attachLight && state.moveToolEnabled && selObj);
 
   for (const item of lightingState.pointLights) {
-    const isSel = sel && item.id === sel.id;
+    const isSel = selLight && item.id === selLight.id;
     item.halo.visible = Boolean(isSel);
     item.marker.material.opacity = isSel ? 1.0 : 0.78;
     const baseScale = Math.max(0.45, Math.min(2.5, state.modelMaxDim * 0.28));
     item.marker.scale.setScalar(isSel ? baseScale * 1.15 : baseScale);
   }
 
-  if (shouldAttach) {
-    transformControls.attach(sel.light);
+  if (attachLight) {
+    transformControls.setMode('translate');
+    transformControls.attach(selLight.light);
+    transformHelper.visible = true;
+  } else if (attachObject) {
+    transformControls.setMode('translate');
+    transformControls.attach(selObj);
     transformHelper.visible = true;
   } else {
     transformControls.detach();
@@ -708,8 +741,59 @@ function updateSelectedPointLightPosUi() {
   el.plPosZ.textContent = sel.light.position.z.toFixed(2);
 }
 
+let inspectorPosRefs = null;
+const tmpWorldPos = new THREE.Vector3();
+let lastShadowBoundsUpdate = 0;
+
+function updateSelectedObjectInspectorPos(obj) {
+  if (!obj || !inspectorPosRefs) return;
+  obj.updateWorldMatrix(true, false);
+  obj.getWorldPosition(tmpWorldPos);
+  inspectorPosRefs.x.textContent = fmtNum(tmpWorldPos.x, 3);
+  inspectorPosRefs.y.textContent = fmtNum(tmpWorldPos.y, 3);
+  inspectorPosRefs.z.textContent = fmtNum(tmpWorldPos.z, 3);
+}
+
+function refreshModelBoundsForShadows() {
+  if (!state.modelRoot) return;
+  state.modelRoot.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(state.modelRoot);
+  if (box.isEmpty()) return;
+  box.getCenter(state.modelCenter);
+  const size = box.getSize(new THREE.Vector3());
+  state.modelMaxDim = Math.max(size.x, size.y, size.z, 0.1);
+  const sphere = box.getBoundingSphere(new THREE.Sphere());
+  state.modelRadius = Math.max(sphere.radius, 0.1);
+  updateSunAndShadowBounds();
+  if (lightingState.shadows.enabled) {
+    renderer.shadowMap.needsUpdate = true;
+  }
+}
+
 transformControls.addEventListener('objectChange', () => {
-  updateSelectedPointLightPosUi();
+  const target = transformControls.object;
+  if (!target) return;
+
+  const selLight = getSelectedPointLight();
+  if (selLight && target === selLight.light) {
+    updateSelectedPointLightPosUi();
+    return;
+  }
+
+  const selObj = getSelectedSceneObject();
+  if (selObj && target === selObj) {
+    selObj.updateMatrixWorld(true);
+    updateSelectedObjectInspectorPos(selObj);
+    if (lightingState.shadows.enabled) {
+      const now = performance.now();
+      if (now - lastShadowBoundsUpdate >= 100) {
+        lastShadowBoundsUpdate = now;
+        refreshModelBoundsForShadows();
+      } else {
+        renderer.shadowMap.needsUpdate = true;
+      }
+    }
+  }
 });
 
 function renderPointLightUi() {
@@ -1342,6 +1426,7 @@ function applyLoadedModel(gltf, fileName, options = {}) {
 
   renderHierarchy();
   renderInspector(null);
+  syncTransformAttachment();
 
   if (!options.silentSuccess) {
     showToast(`Model dimuat: ${fileName}`, 'ok');
@@ -1528,6 +1613,7 @@ function makeCard(titleText) {
 }
 
 function renderInspector(obj) {
+  inspectorPosRefs = null;
   el.inspectorBody.replaceChildren();
 
   if (!obj) {
@@ -1597,9 +1683,15 @@ function renderInspector(obj) {
   const ry = THREE.MathUtils.radToDeg(obj.rotation.y);
   const rz = THREE.MathUtils.radToDeg(obj.rotation.z);
 
+  const posRow = makeVec3Row('Posisi', worldPos.x, worldPos.y, worldPos.z, 3);
+  const posVals = posRow.querySelectorAll('.axis-val');
+  if (posVals.length === 3) {
+    inspectorPosRefs = { x: posVals[0], y: posVals[1], z: posVals[2] };
+  }
+
   const txCard = makeCard('TRANSFORM');
   txCard.body.append(
-    makeVec3Row('Posisi', worldPos.x, worldPos.y, worldPos.z, 3),
+    posRow,
     makeVec3Row('Rotasi', rx, ry, rz, 1),
     makeVec3Row('Skala', obj.scale.x, obj.scale.y, obj.scale.z, 2)
   );
@@ -1699,6 +1791,7 @@ function selectObject(uuid) {
   updateSelectionBox(obj);
   renderHierarchy();
   renderInspector(obj);
+  syncTransformAttachment();
 
   if (obj) {
     const activeRow = el.hierarchyList.querySelector(`.tree-row.is-selected`);
@@ -1727,7 +1820,7 @@ el.canvas.addEventListener('pointerdown', (e) => {
 
 el.canvas.addEventListener('pointerup', (e) => {
   if (!downInfo) return;
-  if (isDraggingTransform || transformControls.dragging) {
+  if (isDraggingTransform || transformControls.dragging || performance.now() - lastGizmoDragEndTime < 120) {
     downInfo = null;
     return;
   }
@@ -1754,7 +1847,12 @@ el.canvas.addEventListener('pointerup', (e) => {
     if (lightHits.length > 0) {
       const id = lightHits[0].object.userData.pointLightId;
       if (id) {
-        setRightTab('lighting');
+        const plTabBtn = document.querySelector('.panel-right .side-btn[data-target="panel-1"]');
+        if (plTabBtn && !plTabBtn.classList.contains('is-active')) {
+          plTabBtn.click();
+        } else {
+          setRightTab('lighting');
+        }
         selectPointLight(id);
         return;
       }
@@ -1932,6 +2030,19 @@ el.toggleRightPanel.addEventListener('click', () => {
 
 el.tabInspector.addEventListener('click', () => setRightTab('inspector'));
 el.tabLighting.addEventListener('click', () => setRightTab('lighting'));
+
+document.querySelectorAll('.panel-right .side-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    setTimeout(() => syncTransformAttachment(), 0);
+  });
+});
+
+el.toolMove?.addEventListener('click', () => {
+  state.moveToolEnabled = !state.moveToolEnabled;
+  el.toolMove.classList.toggle('is-active', state.moveToolEnabled);
+  el.toolMove.setAttribute('aria-pressed', String(state.moveToolEnabled));
+  syncTransformAttachment();
+});
 
 // Lighting Controls Wiring
 el.presetButtons.forEach((btn) => {
