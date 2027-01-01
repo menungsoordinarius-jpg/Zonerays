@@ -724,3 +724,7 @@ details.panel-btn {
   color: #a0a0a6;
   transform: none;
 }
+
+.update-dialog-actions {
+  flex-wrap: wrap;
+}

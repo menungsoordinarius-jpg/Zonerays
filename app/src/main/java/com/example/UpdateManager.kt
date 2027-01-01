@@ -1,30 +1,16 @@
 package com.example
 
 import android.content.Context
-import java.io.BufferedInputStream
-import java.io.File
-import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 import org.json.JSONObject
 
 class UpdateManager(
   private val context: Context,
-  private val onEvent: (JSONObject) -> Unit,
-  private val onInstallReady: (File) -> Unit,
 ) {
   private val executor = Executors.newSingleThreadExecutor()
-  private val cancelFlag = AtomicBoolean(false)
-
-  @Volatile private var activeConnection: HttpURLConnection? = null
-  @Volatile private var pendingApkUrl: String? = null
-  @Volatile private var pendingApkSize: Long = -1L
-  @Volatile private var pendingVersionName: String? = null
-  @Volatile private var pendingVersionCode: Int = 0
-  @Volatile private var isDownloading: Boolean = false
 
   fun currentVersionJson(): String {
     return JSONObject()
@@ -35,11 +21,39 @@ class UpdateManager(
       .toString()
   }
 
+  fun currentUpdateStateJson(): String {
+    return UpdateStore.buildStatePayload(context).toString()
+  }
+
   fun checkForUpdate() {
-    if (isDownloading) return
+    // If actively downloading in Foreground Service, emit current live state without interrupting
+    if (UpdateStore.isDownloading) {
+      UpdateStore.dispatch(UpdateStore.buildStatePayload(context))
+      return
+    }
 
     executor.execute {
-      emitBase("checking", "Memeriksa pembaruan...")
+      UpdateStore.cleanupIfInstalledOrStale(context)
+      val cachedBefore = UpdateStore.readMeta(context)
+      val cachedFinal = UpdateStore.finalFile(context)
+      val cachedPart = UpdateStore.partFile(context)
+      val cachedFinalValid =
+        cachedBefore.latestVersionCode > BuildConfig.VERSION_CODE &&
+          UpdateStore.verifyCompletedApk(
+            context,
+            cachedFinal,
+            cachedBefore.latestVersionCode,
+            cachedBefore.expectedSize,
+          )
+
+      UpdateStore.dispatch(
+        UpdateStore.buildStatePayload(
+          context,
+          UpdateStore.STATUS_CHECKING,
+          "Memeriksa pembaruan...",
+        )
+      )
+
       try {
         val releaseJson = fetchJsonString(LATEST_RELEASE_URL)
         val releaseObj = JSONObject(releaseJson)
@@ -64,7 +78,7 @@ class UpdateManager(
         }
 
         if (versionJsonUrl.isNullOrBlank()) {
-          emitError("File version.json tidak ditemukan pada rilis terbaru.")
+          emitCheckError("File version.json tidak ditemukan pada rilis terbaru.")
           return@execute
         }
 
@@ -77,188 +91,151 @@ class UpdateManager(
           }
 
         if (remoteCode <= 0 || remoteName.isBlank()) {
-          emitError("Format version.json tidak valid.")
+          emitCheckError("Format version.json tidak valid.")
           return@execute
         }
 
         if (remoteCode <= BuildConfig.VERSION_CODE) {
-          pendingApkUrl = null
-          pendingApkSize = -1L
-          pendingVersionName = remoteName
-          pendingVersionCode = remoteCode
-          onEvent(
-            basePayload("uptodate", "Aplikasi sudah versi terbaru.")
+          UpdateStore.discardFilesAndReset(context)
+          UpdateStore.dispatch(
+            JSONObject()
+              .put("status", UpdateStore.STATUS_UPTODATE)
+              .put("message", "Aplikasi sudah versi terbaru.")
+              .put("currentVersionName", BuildConfig.VERSION_NAME)
+              .put("currentVersionCode", BuildConfig.VERSION_CODE)
               .put("latestVersionName", remoteName)
               .put("latestVersionCode", remoteCode)
+              .put("percent", 0)
+              .put("downloadedBytes", 0L)
+              .put("totalBytes", -1L)
+              .put("canResume", false)
+              .put("apkReady", false)
+              .put("isDownloading", false)
           )
           return@execute
         }
 
         if (apkUrl.isNullOrBlank()) {
-          emitError("File zonerays.apk tidak ditemukan pada rilis v$remoteName.")
+          emitCheckError("File zonerays.apk tidak ditemukan pada rilis v$remoteName.")
           return@execute
         }
 
-        pendingApkUrl = apkUrl
-        pendingApkSize = apkSize
-        pendingVersionName = remoteName
-        pendingVersionCode = remoteCode
+        // Discard cached .part and .apk if remote release changed (versionCode or size mismatch)
+        val releaseChanged =
+          cachedBefore.latestVersionCode > 0 &&
+            (cachedBefore.latestVersionCode != remoteCode ||
+              (apkSize > 0L && cachedBefore.expectedSize > 0L && cachedBefore.expectedSize != apkSize))
+        if (releaseChanged) {
+          UpdateStore.discardFilesOnly(context)
+        }
 
-        onEvent(
-          basePayload("available", "Pembaruan tersedia.")
-            .put("latestVersionName", remoteName)
-            .put("latestVersionCode", remoteCode)
-            .put("apkSize", apkSize)
+        UpdateStore.saveReleaseMeta(context, remoteCode, remoteName, apkUrl, apkSize)
+
+        // Already downloaded completely and matches remote version + size -> ready to install directly
+        if (UpdateStore.verifyCompletedApk(context, cachedFinal, remoteCode, apkSize)) {
+          UpdateStore.saveProgressState(
+            context,
+            UpdateStore.STATUS_READY_TO_INSTALL,
+            "Pembaruan siap dipasang.",
+            100,
+            cachedFinal.length(),
+            cachedFinal.length(),
+          )
+          UpdateStore.dispatch(
+            UpdateStore.buildStatePayload(
+              context,
+              UpdateStore.STATUS_READY_TO_INSTALL,
+              "Pembaruan sudah diunduh dan siap dipasang.",
+            )
+          )
+          return@execute
+        }
+
+        // Partial download exists for this exact release -> offer resume
+        val partSize = if (cachedPart.exists()) cachedPart.length() else 0L
+        if (partSize > 0L) {
+          val pct = UpdateStore.computePartialPercent(partSize, apkSize)
+          UpdateStore.saveProgressState(
+            context,
+            UpdateStore.STATUS_PAUSED,
+            "Unduhan sebelumnya tersimpan ($pct%).",
+            pct,
+            partSize,
+            apkSize,
+          )
+          UpdateStore.dispatch(
+            UpdateStore.buildStatePayload(
+              context,
+              UpdateStore.STATUS_PAUSED,
+              "Unduhan sebelumnya tersimpan ($pct%). Tekan Lanjutkan.",
+            )
+          )
+          return@execute
+        }
+
+        UpdateStore.saveProgressState(
+          context,
+          UpdateStore.STATUS_AVAILABLE,
+          "Pembaruan tersedia.",
+          0,
+          0L,
+          apkSize,
         )
-      } catch (e: HttpNotFoundException) {
-        emitBase("uptodate", "Belum ada rilis tersedia.")
+        UpdateStore.dispatch(
+          UpdateStore.buildStatePayload(
+            context,
+            UpdateStore.STATUS_AVAILABLE,
+            "Pembaruan tersedia.",
+          )
+        )
+      } catch (_: HttpNotFoundException) {
+        UpdateStore.dispatch(
+          UpdateStore.buildStatePayload(
+            context,
+            UpdateStore.STATUS_UPTODATE,
+            "Belum ada rilis tersedia.",
+          )
+        )
       } catch (e: Exception) {
+        // Offline / failure fallback: keep already-downloaded APK ready to install
+        if (cachedFinalValid) {
+          UpdateStore.saveProgressState(
+            context,
+            UpdateStore.STATUS_READY_TO_INSTALL,
+            "Pembaruan sudah diunduh dan siap dipasang.",
+            100,
+            cachedFinal.length(),
+            cachedFinal.length(),
+          )
+          UpdateStore.dispatch(
+            UpdateStore.buildStatePayload(
+              context,
+              UpdateStore.STATUS_READY_TO_INSTALL,
+              "Pembaruan sudah diunduh dan siap dipasang.",
+            )
+          )
+          return@execute
+        }
+
         val msg =
           when {
             isNetworkError(e) -> "Tidak ada koneksi internet atau server tidak dapat dijangkau."
             else -> e.message ?: "Gagal memeriksa pembaruan."
           }
-        emitError(msg)
+        emitCheckError(msg)
       }
-    }
-  }
-
-  fun downloadUpdate() {
-    val apkUrl = pendingApkUrl
-    if (apkUrl.isNullOrBlank()) {
-      emitError("Tidak ada pembaruan yang siap diunduh.")
-      return
-    }
-    if (isDownloading) return
-
-    cancelFlag.set(false)
-    isDownloading = true
-
-    executor.execute {
-      val updatesDir = File(context.cacheDir, "updates")
-      if (!updatesDir.exists() && !updatesDir.mkdirs()) {
-        isDownloading = false
-        emitError("Gagal menyiapkan folder unduhan.")
-        return@execute
-      }
-
-      val partFile = File(updatesDir, "zonerays.apk.part")
-      val finalFile = File(updatesDir, "zonerays.apk")
-      if (partFile.exists()) partFile.delete()
-
-      var conn: HttpURLConnection? = null
-      try {
-        emitProgress(0, 0L, pendingApkSize, "Mengunduh pembaruan...")
-        conn = openTrustedConnection(apkUrl, "application/octet-stream")
-        activeConnection = conn
-
-        val code = conn.responseCode
-        if (code !in 200..299) {
-          throw IllegalStateException("Server mengembalikan HTTP $code.")
-        }
-
-        val headerLength = conn.contentLengthLong
-        val totalBytes = if (headerLength > 0L) headerLength else pendingApkSize
-
-        var downloaded = 0L
-        var lastEmitTime = 0L
-        var lastPercent = -1
-
-        BufferedInputStream(conn.inputStream, BUFFER_SIZE).use { input ->
-          FileOutputStream(partFile).use { output ->
-            val buf = ByteArray(BUFFER_SIZE)
-            while (true) {
-              if (cancelFlag.get()) {
-                output.flush()
-                break
-              }
-              val read = input.read(buf)
-              if (read == -1) break
-              output.write(buf, 0, read)
-              downloaded += read
-
-              val now = System.currentTimeMillis()
-              val pct =
-                if (totalBytes > 0L) {
-                  ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 100)
-                } else {
-                  0
-                }
-              if (pct != lastPercent || now - lastEmitTime >= 150L) {
-                lastPercent = pct
-                lastEmitTime = now
-                emitProgress(pct, downloaded, totalBytes, "Mengunduh pembaruan...")
-              }
-            }
-            output.flush()
-          }
-        }
-
-        if (cancelFlag.get()) {
-          partFile.delete()
-          onEvent(
-            basePayload("cancelled", "Unduhan dibatalkan.")
-              .put("latestVersionName", pendingVersionName ?: "")
-              .put("latestVersionCode", pendingVersionCode)
-          )
-          return@execute
-        }
-
-        if (partFile.length() < 1024L || !hasZipSignature(partFile)) {
-          partFile.delete()
-          emitError("File APK yang diunduh tidak valid atau rusak.")
-          return@execute
-        }
-
-        if (finalFile.exists()) finalFile.delete()
-        if (!partFile.renameTo(finalFile)) {
-          partFile.copyTo(finalFile, overwrite = true)
-          partFile.delete()
-        }
-
-        emitProgress(100, downloaded, if (totalBytes > 0L) totalBytes else downloaded, "Membuka pemasang...")
-        onEvent(
-          basePayload("downloaded", "Unduhan selesai. Membuka pemasang...")
-            .put("percent", 100)
-            .put("latestVersionName", pendingVersionName ?: "")
-            .put("latestVersionCode", pendingVersionCode)
-        )
-        onInstallReady(finalFile)
-      } catch (e: Exception) {
-        partFile.delete()
-        if (cancelFlag.get()) {
-          onEvent(
-            basePayload("cancelled", "Unduhan dibatalkan.")
-              .put("latestVersionName", pendingVersionName ?: "")
-              .put("latestVersionCode", pendingVersionCode)
-          )
-        } else {
-          val msg =
-            when {
-              isNetworkError(e) -> "Unduhan gagal. Periksa koneksi internet Anda."
-              else -> e.message ?: "Gagal mengunduh pembaruan."
-            }
-          emitError(msg)
-        }
-      } finally {
-        activeConnection = null
-        conn?.disconnect()
-        isDownloading = false
-      }
-    }
-  }
-
-  fun cancelUpdate() {
-    cancelFlag.set(true)
-    val conn = activeConnection
-    if (conn != null) {
-      Thread { runCatching { conn.disconnect() } }.start()
     }
   }
 
   fun shutdown() {
-    cancelUpdate()
+    // Do NOT cancel Foreground Service here — background download must continue.
     executor.shutdownNow()
+  }
+
+  private fun emitCheckError(message: String) {
+    UpdateStore.dispatch(
+      UpdateStore.buildStatePayload(context, UpdateStore.STATUS_ERROR, message)
+    )
   }
 
   private fun fetchJsonString(url: String): String {
@@ -324,19 +301,6 @@ class UpdateManager(
       host.endsWith(".githubusercontent.com")
   }
 
-  private fun hasZipSignature(file: File): Boolean {
-    return runCatching {
-      file.inputStream().use { input ->
-        val header = ByteArray(4)
-        input.read(header) == 4 &&
-          header[0] == 0x50.toByte() &&
-          header[1] == 0x4B.toByte() &&
-          header[2] == 0x03.toByte() &&
-          header[3] == 0x04.toByte()
-      }
-    }.getOrDefault(false)
-  }
-
   private fun isNetworkError(e: Exception): Boolean {
     return e is java.net.UnknownHostException ||
       e is java.net.SocketTimeoutException ||
@@ -346,44 +310,11 @@ class UpdateManager(
       e is java.io.InterruptedIOException
   }
 
-  private fun basePayload(status: String, message: String): JSONObject {
-    return JSONObject()
-      .put("status", status)
-      .put("message", message)
-      .put("currentVersionName", BuildConfig.VERSION_NAME)
-      .put("currentVersionCode", BuildConfig.VERSION_CODE)
-  }
-
-  private fun emitBase(status: String, message: String) {
-    onEvent(basePayload(status, message))
-  }
-
-  private fun emitProgress(percent: Int, downloaded: Long, total: Long, message: String) {
-    onEvent(
-      basePayload("downloading", message)
-        .put("percent", percent)
-        .put("downloadedBytes", downloaded)
-        .put("totalBytes", total)
-        .put("latestVersionName", pendingVersionName ?: "")
-        .put("latestVersionCode", pendingVersionCode)
-    )
-  }
-
-  private fun emitError(message: String) {
-    val payload = basePayload("error", message)
-    if (!pendingVersionName.isNullOrBlank()) {
-      payload.put("latestVersionName", pendingVersionName)
-      payload.put("latestVersionCode", pendingVersionCode)
-    }
-    onEvent(payload)
-  }
-
   private class HttpNotFoundException : Exception()
 
   companion object {
     const val LATEST_RELEASE_URL =
       "https://api.github.com/repos/menungsoordinarius-jpg/Zonerays/releases/latest"
-    private const val BUFFER_SIZE = 16 * 1024
     private const val MAX_REDIRECTS = 5
   }
 }

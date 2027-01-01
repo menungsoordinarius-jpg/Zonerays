@@ -115,6 +115,7 @@ const el = {
   updateProgressWrap: document.getElementById('update-progress-wrap'),
   updateProgressFill: document.getElementById('update-progress-fill'),
   updateProgressPct: document.getElementById('update-progress-pct'),
+  updateCloseBtn: document.getElementById('update-close-btn'),
   updateCancelBtn: document.getElementById('update-cancel-btn'),
   updateRetryBtn: document.getElementById('update-retry-btn'),
   updateDownloadBtn: document.getElementById('update-download-btn'),
@@ -2070,7 +2071,7 @@ window.addEventListener('keydown', (e) => {
     el.toggleWireframe.click();
   } else if (e.key === 'Escape') {
     if (el.updateDialogOverlay && !el.updateDialogOverlay.hidden) {
-      if (!updateDialogState.downloading) closeUpdateDialog();
+      closeUpdateDialog();
     }
     closeRenderDialog();
     closeFileMenu();
@@ -2257,8 +2258,11 @@ el.renderConfirmBtn?.addEventListener('click', () => {
 // ---------- Update Dalam Aplikasi ----------
 const updateDialogState = {
   downloading: false,
-  retryMode: 'check', // 'check' | 'download' | 'install'
+  primaryMode: 'download', // 'download' | 'resume' | 'install'
   hasLatest: false,
+  apkReady: false,
+  canResume: false,
+  percent: 0,
   currentText: '-',
   latestText: '-',
 };
@@ -2280,8 +2284,20 @@ function readCurrentAppVersion() {
   return '-';
 }
 
+function readStoredUpdateState() {
+  try {
+    if (window.ZoneraysBridge && typeof window.ZoneraysBridge.getUpdateStateJson === 'function') {
+      return JSON.parse(window.ZoneraysBridge.getUpdateStateJson());
+    }
+  } catch (err) {
+    console.error(err);
+  }
+  return null;
+}
+
 function setUpdateProgress(percent) {
   const safePct = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
+  updateDialogState.percent = safePct;
   if (el.updateProgressFill) el.updateProgressFill.style.width = `${safePct}%`;
   if (el.updateProgressPct) el.updateProgressPct.textContent = `${safePct}%`;
 }
@@ -2291,6 +2307,14 @@ function setUpdateStatus(message, tone = '') {
   el.updateStatusText.textContent = message;
   el.updateStatusText.classList.toggle('is-error', tone === 'error');
   el.updateStatusText.classList.toggle('is-ok', tone === 'ok');
+}
+
+function setPrimaryButton(visible, mode, label) {
+  updateDialogState.primaryMode = mode;
+  if (!el.updateDownloadBtn) return;
+  el.updateDownloadBtn.hidden = !visible;
+  el.updateDownloadBtn.disabled = false;
+  if (label) el.updateDownloadBtn.textContent = label;
 }
 
 function openUpdateDialog() {
@@ -2304,27 +2328,40 @@ function openUpdateDialog() {
   if (el.updateCurrentVer) el.updateCurrentVer.textContent = updateDialogState.currentText;
   el.updateDialogOverlay.hidden = false;
 
-  if (!updateDialogState.downloading) {
-    updateDialogState.hasLatest = false;
-    updateDialogState.latestText = '-';
-    if (el.updateLatestVer) el.updateLatestVer.textContent = '-';
-    if (el.updateProgressWrap) el.updateProgressWrap.hidden = true;
-    setUpdateProgress(0);
-    triggerCheckForUpdate();
+  const snapshot = readStoredUpdateState();
+  if (snapshot) {
+    window.onZoneraysUpdateEvent(snapshot);
+    const keepCurrentView =
+      snapshot.isDownloading ||
+      snapshot.status === 'downloading' ||
+      snapshot.apkReady ||
+      snapshot.status === 'ready_to_install' ||
+      snapshot.status === 'permission_required' ||
+      snapshot.canResume ||
+      snapshot.status === 'paused';
+    if (!keepCurrentView) {
+      triggerCheckForUpdate();
+    }
+    return;
   }
+
+  triggerCheckForUpdate();
 }
 
 function closeUpdateDialog() {
   if (el.updateDialogOverlay) el.updateDialogOverlay.hidden = true;
 }
 
+window.openZoneraysUpdateDialog = () => {
+  openUpdateDialog();
+};
+
 function triggerCheckForUpdate() {
   updateDialogState.downloading = false;
-  updateDialogState.retryMode = 'check';
   if (el.updateProgressWrap) el.updateProgressWrap.hidden = true;
-  if (el.updateDownloadBtn) el.updateDownloadBtn.hidden = true;
+  if (el.updateCancelBtn) el.updateCancelBtn.hidden = true;
   if (el.updateRetryBtn) el.updateRetryBtn.hidden = true;
-  if (el.updateCancelBtn) el.updateCancelBtn.textContent = 'Batal';
+  setPrimaryButton(false, 'download', 'Unduh');
 
   if (window.ZoneraysBridge && typeof window.ZoneraysBridge.checkForUpdate === 'function') {
     setUpdateStatus('Memeriksa pembaruan...');
@@ -2337,13 +2374,13 @@ function triggerCheckForUpdate() {
 function triggerDownloadUpdate() {
   if (window.ZoneraysBridge && typeof window.ZoneraysBridge.downloadUpdate === 'function') {
     updateDialogState.downloading = true;
-    updateDialogState.retryMode = 'download';
-    setUpdateProgress(0);
+    const resumePct = updateDialogState.canResume ? updateDialogState.percent : 0;
+    setUpdateProgress(resumePct);
     if (el.updateProgressWrap) el.updateProgressWrap.hidden = false;
-    if (el.updateDownloadBtn) el.updateDownloadBtn.hidden = true;
+    if (el.updateCancelBtn) el.updateCancelBtn.hidden = false;
     if (el.updateRetryBtn) el.updateRetryBtn.hidden = true;
-    if (el.updateCancelBtn) el.updateCancelBtn.textContent = 'Batal';
-    setUpdateStatus('Mengunduh pembaruan...');
+    setPrimaryButton(false, 'download', 'Unduh');
+    setUpdateStatus(`Mengunduh pembaruan... ${resumePct}%`);
     window.ZoneraysBridge.downloadUpdate();
   } else {
     setUpdateStatus('Fitur unduh hanya tersedia pada aplikasi Android.', 'error');
@@ -2361,84 +2398,121 @@ window.onZoneraysUpdateEvent = (evt) => {
     if (el.updateCurrentVer) el.updateCurrentVer.textContent = updateDialogState.currentText;
   }
 
-  if (evt.latestVersionName) {
+  if (evt.latestVersionName && Number(evt.latestVersionCode || 0) > 0) {
     updateDialogState.hasLatest = true;
     updateDialogState.latestText = formatVersionLabel(
       evt.latestVersionName,
       Number(evt.latestVersionCode || 0),
     );
     if (el.updateLatestVer) el.updateLatestVer.textContent = updateDialogState.latestText;
+  } else if (evt.status === 'checking' && !updateDialogState.hasLatest) {
+    if (el.updateLatestVer) el.updateLatestVer.textContent = '-';
   }
 
   const status = evt.status;
   const msg = evt.message || '';
+  const pct = Math.max(0, Math.min(100, Math.round(Number(evt.percent) || 0)));
+  const canResume = Boolean(evt.canResume);
+  const apkReady = Boolean(evt.apkReady);
+
+  updateDialogState.canResume = canResume;
+  updateDialogState.apkReady = apkReady;
 
   if (status === 'checking') {
     updateDialogState.downloading = false;
     if (el.updateProgressWrap) el.updateProgressWrap.hidden = true;
-    if (el.updateDownloadBtn) el.updateDownloadBtn.hidden = true;
+    if (el.updateCancelBtn) el.updateCancelBtn.hidden = true;
     if (el.updateRetryBtn) el.updateRetryBtn.hidden = true;
+    setPrimaryButton(false, 'download', 'Unduh');
     setUpdateStatus(msg || 'Memeriksa pembaruan...');
   } else if (status === 'uptodate') {
     updateDialogState.downloading = false;
+    updateDialogState.canResume = false;
+    updateDialogState.apkReady = false;
     if (el.updateProgressWrap) el.updateProgressWrap.hidden = true;
-    if (el.updateDownloadBtn) el.updateDownloadBtn.hidden = true;
+    if (el.updateCancelBtn) el.updateCancelBtn.hidden = true;
     if (el.updateRetryBtn) el.updateRetryBtn.hidden = true;
-    if (!evt.latestVersionName && el.updateLatestVer) {
-      el.updateLatestVer.textContent = updateDialogState.currentText;
+    setPrimaryButton(false, 'download', 'Unduh');
+    if (el.updateLatestVer) {
+      el.updateLatestVer.textContent =
+        evt.latestVersionName
+          ? formatVersionLabel(evt.latestVersionName, Number(evt.latestVersionCode || 0))
+          : updateDialogState.currentText;
     }
     setUpdateStatus(msg || 'Aplikasi sudah versi terbaru.', 'ok');
   } else if (status === 'available') {
     updateDialogState.downloading = false;
-    updateDialogState.retryMode = 'download';
-    if (el.updateProgressWrap) el.updateProgressWrap.hidden = true;
-    if (el.updateDownloadBtn) {
-      el.updateDownloadBtn.hidden = false;
-      el.updateDownloadBtn.disabled = false;
-    }
+    if (el.updateCancelBtn) el.updateCancelBtn.hidden = true;
     if (el.updateRetryBtn) el.updateRetryBtn.hidden = true;
+    if (canResume && pct > 0) {
+      if (el.updateProgressWrap) el.updateProgressWrap.hidden = false;
+      setUpdateProgress(pct);
+      setPrimaryButton(true, 'resume', `Lanjutkan (${pct}%)`);
+    } else {
+      if (el.updateProgressWrap) el.updateProgressWrap.hidden = true;
+      setUpdateProgress(0);
+      setPrimaryButton(true, 'download', 'Unduh');
+    }
     setUpdateStatus(msg || 'Pembaruan tersedia.');
   } else if (status === 'downloading') {
     updateDialogState.downloading = true;
-    updateDialogState.retryMode = 'download';
     if (el.updateProgressWrap) el.updateProgressWrap.hidden = false;
-    setUpdateProgress(evt.percent ?? 0);
-    if (el.updateDownloadBtn) el.updateDownloadBtn.hidden = true;
+    setUpdateProgress(pct);
+    if (el.updateCancelBtn) el.updateCancelBtn.hidden = false;
     if (el.updateRetryBtn) el.updateRetryBtn.hidden = true;
-    setUpdateStatus(msg || 'Mengunduh pembaruan...');
-  } else if (status === 'downloaded') {
+    setPrimaryButton(false, 'download', 'Unduh');
+    setUpdateStatus(msg || `Mengunduh pembaruan... ${pct}%`);
+  } else if (status === 'paused' || status === 'cancelled') {
     updateDialogState.downloading = false;
-    updateDialogState.retryMode = 'install';
+    if (el.updateCancelBtn) el.updateCancelBtn.hidden = true;
+    if (canResume) {
+      if (el.updateProgressWrap) el.updateProgressWrap.hidden = false;
+      setUpdateProgress(pct);
+      if (el.updateRetryBtn) el.updateRetryBtn.hidden = true;
+      setPrimaryButton(true, 'resume', `Lanjutkan (${pct}%)`);
+      setUpdateStatus(msg || `Unduhan dijeda (${pct}%).`);
+    } else {
+      if (el.updateProgressWrap) el.updateProgressWrap.hidden = true;
+      if (el.updateRetryBtn) el.updateRetryBtn.hidden = false;
+      setPrimaryButton(updateDialogState.hasLatest, 'download', 'Unduh');
+      setUpdateStatus(msg || 'Unduhan dibatalkan.');
+    }
+  } else if (status === 'ready_to_install' || status === 'downloaded') {
+    updateDialogState.downloading = false;
+    updateDialogState.apkReady = true;
     if (el.updateProgressWrap) el.updateProgressWrap.hidden = false;
     setUpdateProgress(100);
-    if (el.updateDownloadBtn) el.updateDownloadBtn.hidden = true;
-    if (el.updateRetryBtn) el.updateRetryBtn.hidden = false;
-    setUpdateStatus(msg || 'Unduhan selesai. Membuka pemasang...', 'ok');
-  } else if (status === 'cancelled') {
-    updateDialogState.downloading = false;
-    updateDialogState.retryMode = updateDialogState.hasLatest ? 'download' : 'check';
-    if (el.updateProgressWrap) el.updateProgressWrap.hidden = true;
-    if (el.updateDownloadBtn) el.updateDownloadBtn.hidden = !updateDialogState.hasLatest;
-    if (el.updateRetryBtn) el.updateRetryBtn.hidden = false;
-    setUpdateStatus(msg || 'Unduhan dibatalkan.');
+    if (el.updateCancelBtn) el.updateCancelBtn.hidden = true;
+    if (el.updateRetryBtn) el.updateRetryBtn.hidden = true;
+    setPrimaryButton(true, 'install', 'Pasang');
+    setUpdateStatus(msg || 'Pembaruan siap dipasang.', 'ok');
   } else if (status === 'permission_required') {
     updateDialogState.downloading = false;
-    updateDialogState.retryMode = 'install';
+    updateDialogState.apkReady = true;
     if (el.updateProgressWrap) el.updateProgressWrap.hidden = false;
     setUpdateProgress(100);
-    if (el.updateDownloadBtn) el.updateDownloadBtn.hidden = true;
-    if (el.updateRetryBtn) el.updateRetryBtn.hidden = false;
-    setUpdateStatus(msg || 'Izinkan pemasangan dari sumber ini, lalu tekan Coba lagi.', 'error');
+    if (el.updateCancelBtn) el.updateCancelBtn.hidden = true;
+    if (el.updateRetryBtn) el.updateRetryBtn.hidden = true;
+    setPrimaryButton(true, 'install', 'Pasang');
+    setUpdateStatus(msg || 'Izinkan pemasangan dari sumber ini untuk memasang pembaruan.', 'error');
   } else if (status === 'error') {
-    const wasDownloading = updateDialogState.downloading;
     updateDialogState.downloading = false;
-    if (wasDownloading && updateDialogState.hasLatest) {
-      updateDialogState.retryMode = 'download';
-    } else if (updateDialogState.retryMode !== 'install') {
-      updateDialogState.retryMode = updateDialogState.hasLatest ? 'download' : 'check';
+    if (el.updateCancelBtn) el.updateCancelBtn.hidden = true;
+    if (apkReady) {
+      if (el.updateProgressWrap) el.updateProgressWrap.hidden = false;
+      setUpdateProgress(100);
+      if (el.updateRetryBtn) el.updateRetryBtn.hidden = true;
+      setPrimaryButton(true, 'install', 'Pasang');
+    } else if (canResume) {
+      if (el.updateProgressWrap) el.updateProgressWrap.hidden = false;
+      setUpdateProgress(pct);
+      if (el.updateRetryBtn) el.updateRetryBtn.hidden = false;
+      setPrimaryButton(true, 'resume', `Lanjutkan (${pct}%)`);
+    } else {
+      if (el.updateProgressWrap) el.updateProgressWrap.hidden = true;
+      if (el.updateRetryBtn) el.updateRetryBtn.hidden = false;
+      setPrimaryButton(false, 'download', 'Unduh');
     }
-    if (el.updateDownloadBtn) el.updateDownloadBtn.hidden = true;
-    if (el.updateRetryBtn) el.updateRetryBtn.hidden = false;
     setUpdateStatus(msg || 'Terjadi kesalahan saat memeriksa pembaruan.', 'error');
   }
 };
@@ -2449,35 +2523,31 @@ el.actionCheckUpdate?.addEventListener('click', (e) => {
 });
 
 el.updateDownloadBtn?.addEventListener('click', () => {
-  triggerDownloadUpdate();
-});
-
-el.updateRetryBtn?.addEventListener('click', () => {
-  if (updateDialogState.retryMode === 'install') {
+  if (updateDialogState.primaryMode === 'install') {
     if (window.ZoneraysBridge && typeof window.ZoneraysBridge.installPendingApk === 'function') {
       window.ZoneraysBridge.installPendingApk();
-    } else {
-      triggerCheckForUpdate();
     }
-  } else if (updateDialogState.retryMode === 'download') {
-    triggerDownloadUpdate();
   } else {
-    triggerCheckForUpdate();
+    triggerDownloadUpdate();
   }
 });
 
+el.updateRetryBtn?.addEventListener('click', () => {
+  triggerCheckForUpdate();
+});
+
+el.updateCloseBtn?.addEventListener('click', () => {
+  closeUpdateDialog();
+});
+
 el.updateCancelBtn?.addEventListener('click', () => {
-  if (updateDialogState.downloading) {
-    if (window.ZoneraysBridge && typeof window.ZoneraysBridge.cancelUpdate === 'function') {
-      window.ZoneraysBridge.cancelUpdate();
-    }
-  } else {
-    closeUpdateDialog();
+  if (window.ZoneraysBridge && typeof window.ZoneraysBridge.cancelUpdate === 'function') {
+    window.ZoneraysBridge.cancelUpdate();
   }
 });
 
 el.updateDialogOverlay?.addEventListener('click', (e) => {
-  if (e.target === el.updateDialogOverlay && !updateDialogState.downloading) {
+  if (e.target === el.updateDialogOverlay) {
     closeUpdateDialog();
   }
 });

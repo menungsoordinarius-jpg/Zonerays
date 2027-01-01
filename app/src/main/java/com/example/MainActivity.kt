@@ -3,8 +3,11 @@ package com.example
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
+import android.content.BroadcastReceiver
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.media.MediaScannerConnection
 import android.net.Uri
@@ -52,26 +55,34 @@ class MainActivity : ComponentActivity() {
 
   @Volatile private var pendingPngBytes: ByteArray? = null
   @Volatile private var pendingPngFileName: String? = null
-  @Volatile private var pendingInstallFile: File? = null
-  @Volatile private var lastKnownLatestVersionName: String = ""
-  @Volatile private var lastKnownLatestVersionCode: Int = 0
+  @Volatile private var pendingOpenUpdateDialog: Boolean = false
+  @Volatile private var webPageReady: Boolean = false
+  @Volatile private var installLaunchedThisResume: Boolean = false
+
+  private val updateEventListener: (JSONObject) -> Unit = { payload ->
+    notifyWebUpdateEvent(payload)
+  }
+
+  private val installReadyReceiver =
+    object : BroadcastReceiver() {
+      override fun onReceive(context: Context?, intent: Intent?) {
+        if (intent?.action != UpdateDownloadService.ACTION_INSTALL_READY) return
+        val apkFile = UpdateStore.finalFile(this@MainActivity)
+        if (apkFile.exists() && UpdateStore.isAppInForeground) {
+          installApk(apkFile)
+        }
+      }
+    }
+
+  private val notificationPermissionLauncher =
+    registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+      // Proceed with download regardless of notification permission so progress still works in popup
+      UpdateDownloadService.startDownload(this)
+    }
 
   private val installPermissionLauncher =
     registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-      val apkFile = pendingInstallFile
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
-        notifyWebUpdateEvent(
-          JSONObject()
-            .put("status", "permission_required")
-            .put("message", "Izin instalasi belum diberikan. Aktifkan izin lalu tekan Coba lagi.")
-            .put("currentVersionName", BuildConfig.VERSION_NAME)
-            .put("currentVersionCode", BuildConfig.VERSION_CODE)
-            .put("latestVersionName", lastKnownLatestVersionName)
-            .put("latestVersionCode", lastKnownLatestVersionCode)
-        )
-      } else if (apkFile != null && apkFile.exists()) {
-        launchInstallerIntent(apkFile)
-      }
+      handleReturnFromInstallPermissionSettings()
     }
 
   private val storagePermissionLauncher =
@@ -164,37 +175,51 @@ class MainActivity : ComponentActivity() {
     }
 
     @JavascriptInterface
+    fun getUpdateStateJson(): String {
+      return updateManager.currentUpdateStateJson()
+    }
+
+    @JavascriptInterface
     fun checkForUpdate() {
       updateManager.checkForUpdate()
     }
 
     @JavascriptInterface
     fun downloadUpdate() {
-      updateManager.downloadUpdate()
+      runOnUiThread { startUpdateDownloadWithPermission() }
     }
 
     @JavascriptInterface
     fun cancelUpdate() {
-      updateManager.cancelUpdate()
+      UpdateDownloadService.cancelDownload(this@MainActivity)
     }
 
     @JavascriptInterface
     fun installPendingApk() {
-      val cachedApk = File(cacheDir, "updates/zonerays.apk")
-      val target = pendingInstallFile?.takeIf { it.exists() } ?: cachedApk.takeIf { it.exists() }
-      if (target == null) {
-        notifyWebUpdateEvent(
-          JSONObject()
-            .put("status", "error")
-            .put("message", "File APK pembaruan tidak ditemukan. Silakan unduh ulang.")
-            .put("currentVersionName", BuildConfig.VERSION_NAME)
-            .put("currentVersionCode", BuildConfig.VERSION_CODE)
-            .put("latestVersionName", lastKnownLatestVersionName)
-            .put("latestVersionCode", lastKnownLatestVersionCode)
-        )
-        return
+      runOnUiThread {
+        UpdateStore.cleanupIfInstalledOrStale(this@MainActivity)
+        val meta = UpdateStore.readMeta(this@MainActivity)
+        val cachedApk = UpdateStore.finalFile(this@MainActivity)
+        val valid =
+          meta.latestVersionCode > BuildConfig.VERSION_CODE &&
+            UpdateStore.verifyCompletedApk(
+              this@MainActivity,
+              cachedApk,
+              meta.latestVersionCode,
+              meta.expectedSize,
+            )
+        if (!valid) {
+          UpdateStore.dispatch(
+            UpdateStore.buildStatePayload(
+              this@MainActivity,
+              UpdateStore.STATUS_ERROR,
+              "File APK pembaruan tidak lengkap atau versi tidak cocok.",
+            )
+          )
+          return@runOnUiThread
+        }
+        installApk(cachedApk)
       }
-      runOnUiThread { installApk(target) }
     }
   }
 
@@ -307,10 +332,6 @@ class MainActivity : ComponentActivity() {
   }
 
   private fun notifyWebUpdateEvent(payload: JSONObject) {
-    val latestName = payload.optString("latestVersionName", "")
-    val latestCode = payload.optInt("latestVersionCode", 0)
-    if (latestName.isNotBlank()) lastKnownLatestVersionName = latestName
-    if (latestCode > 0) lastKnownLatestVersionCode = latestCode
     val jsonStr = payload.toString()
     runOnUiThread {
       if (::webView.isInitialized && !isDestroyed && !isFinishing) {
@@ -322,36 +343,144 @@ class MainActivity : ComponentActivity() {
     }
   }
 
-  private fun handleInstallReady(apkFile: File) {
-    pendingInstallFile = apkFile
-    runOnUiThread { installApk(apkFile) }
+  private fun openUpdateDialogInWeb() {
+    runOnUiThread {
+      if (::webView.isInitialized && !isDestroyed && !isFinishing && webPageReady) {
+        pendingOpenUpdateDialog = false
+        webView.evaluateJavascript(
+          "window.openZoneraysUpdateDialog && window.openZoneraysUpdateDialog();",
+          null,
+        )
+      }
+    }
   }
 
-  private fun installApk(apkFile: File) {
-    if (!apkFile.exists()) {
-      notifyWebUpdateEvent(
-        JSONObject()
-          .put("status", "error")
-          .put("message", "File APK tidak ditemukan.")
-          .put("currentVersionName", BuildConfig.VERSION_NAME)
-          .put("currentVersionCode", BuildConfig.VERSION_CODE)
-          .put("latestVersionName", lastKnownLatestVersionName)
-          .put("latestVersionCode", lastKnownLatestVersionCode)
+  private fun startUpdateDownloadWithPermission() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      val granted =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+          PackageManager.PERMISSION_GRANTED
+      if (!granted) {
+        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        return
+      }
+    }
+    UpdateDownloadService.startDownload(this)
+  }
+
+  private fun handleReturnFromInstallPermissionSettings() {
+    UpdateStore.cleanupIfInstalledOrStale(this)
+    val meta = UpdateStore.readMeta(this)
+    val apkFile = UpdateStore.finalFile(this)
+    val apkValid =
+      meta.latestVersionCode > BuildConfig.VERSION_CODE &&
+        UpdateStore.verifyCompletedApk(this, apkFile, meta.latestVersionCode, meta.expectedSize)
+
+    if (!apkValid) {
+      UpdateStore.setAwaitingInstallPermission(this, false)
+      return
+    }
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+      UpdateStore.saveProgressState(
+        this,
+        UpdateStore.STATUS_PERMISSION_REQUIRED,
+        "Izin instalasi belum diberikan. Aktifkan izin lalu tekan Pasang.",
+        100,
+        apkFile.length(),
+        apkFile.length(),
+      )
+      UpdateStore.dispatch(
+        UpdateStore.buildStatePayload(
+          this,
+          UpdateStore.STATUS_PERMISSION_REQUIRED,
+          "Izin instalasi belum diberikan. Aktifkan izin lalu tekan Pasang.",
+        )
       )
       return
     }
 
-    pendingInstallFile = apkFile
+    UpdateStore.setAwaitingInstallPermission(this, false)
+    UpdateStore.saveProgressState(
+      this,
+      UpdateStore.STATUS_READY_TO_INSTALL,
+      "Membuka pemasang pembaruan...",
+      100,
+      apkFile.length(),
+      apkFile.length(),
+    )
+    UpdateStore.dispatch(
+      UpdateStore.buildStatePayload(
+        this,
+        UpdateStore.STATUS_READY_TO_INSTALL,
+        "Membuka pemasang pembaruan...",
+      )
+    )
+    launchInstallerIntent(apkFile)
+  }
+
+  private fun maybeResumePendingInstallAfterPermission() {
+    if (installLaunchedThisResume) return
+    UpdateStore.cleanupIfInstalledOrStale(this)
+    if (!UpdateStore.isAwaitingInstallPermission(this)) return
+
+    val meta = UpdateStore.readMeta(this)
+    val apkFile = UpdateStore.finalFile(this)
+    val apkValid =
+      meta.latestVersionCode > BuildConfig.VERSION_CODE &&
+        UpdateStore.verifyCompletedApk(this, apkFile, meta.latestVersionCode, meta.expectedSize)
+    if (!apkValid) {
+      UpdateStore.setAwaitingInstallPermission(this, false)
+      return
+    }
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && packageManager.canRequestPackageInstalls()) {
+      installLaunchedThisResume = true
+      UpdateStore.setAwaitingInstallPermission(this, false)
+      UpdateStore.saveProgressState(
+        this,
+        UpdateStore.STATUS_READY_TO_INSTALL,
+        "Membuka pemasang pembaruan...",
+        100,
+        apkFile.length(),
+        apkFile.length(),
+      )
+      pendingOpenUpdateDialog = true
+      if (webPageReady) openUpdateDialogInWeb()
+      launchInstallerIntent(apkFile)
+    }
+  }
+
+  private fun installApk(apkFile: File) {
+    UpdateStore.cleanupIfInstalledOrStale(this)
+    val meta = UpdateStore.readMeta(this)
+    if (!UpdateStore.verifyCompletedApk(this, apkFile, meta.latestVersionCode, meta.expectedSize)) {
+      UpdateStore.dispatch(
+        UpdateStore.buildStatePayload(
+          this,
+          UpdateStore.STATUS_ERROR,
+          "File APK tidak lengkap atau tidak sesuai versi.",
+        )
+      )
+      return
+    }
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
-      notifyWebUpdateEvent(
-        JSONObject()
-          .put("status", "permission_required")
-          .put("message", "Izinkan aplikasi memasang paket dari sumber ini, lalu kembali ke aplikasi.")
-          .put("currentVersionName", BuildConfig.VERSION_NAME)
-          .put("currentVersionCode", BuildConfig.VERSION_CODE)
-          .put("latestVersionName", lastKnownLatestVersionName)
-          .put("latestVersionCode", lastKnownLatestVersionCode)
+      UpdateStore.setAwaitingInstallPermission(this, true)
+      UpdateStore.saveProgressState(
+        this,
+        UpdateStore.STATUS_PERMISSION_REQUIRED,
+        "Izinkan pemasangan dari sumber ini untuk memasang pembaruan.",
+        100,
+        apkFile.length(),
+        apkFile.length(),
+      )
+      UpdateStore.dispatch(
+        UpdateStore.buildStatePayload(
+          this,
+          UpdateStore.STATUS_PERMISSION_REQUIRED,
+          "Izinkan pemasangan dari sumber ini untuk memasang pembaruan.",
+        )
       )
       val settingsIntent =
         Intent(
@@ -361,17 +490,19 @@ class MainActivity : ComponentActivity() {
       try {
         installPermissionLauncher.launch(settingsIntent)
       } catch (_: ActivityNotFoundException) {
-        notifyWebUpdateEvent(
-          JSONObject()
-            .put("status", "error")
-            .put("message", "Tidak dapat membuka pengaturan izin instalasi.")
-            .put("currentVersionName", BuildConfig.VERSION_NAME)
-            .put("currentVersionCode", BuildConfig.VERSION_CODE)
+        UpdateStore.setAwaitingInstallPermission(this, false)
+        UpdateStore.dispatch(
+          UpdateStore.buildStatePayload(
+            this,
+            UpdateStore.STATUS_ERROR,
+            "Tidak dapat membuka pengaturan izin instalasi.",
+          )
         )
       }
       return
     }
 
+    UpdateStore.setAwaitingInstallPermission(this, false)
     launchInstallerIntent(apkFile)
   }
 
@@ -386,14 +517,12 @@ class MainActivity : ComponentActivity() {
         }
       startActivity(installIntent)
     } catch (e: Exception) {
-      notifyWebUpdateEvent(
-        JSONObject()
-          .put("status", "error")
-          .put("message", "Gagal membuka pemasang APK: ${e.message ?: "error"}")
-          .put("currentVersionName", BuildConfig.VERSION_NAME)
-          .put("currentVersionCode", BuildConfig.VERSION_CODE)
-          .put("latestVersionName", lastKnownLatestVersionName)
-          .put("latestVersionCode", lastKnownLatestVersionCode)
+      UpdateStore.dispatch(
+        UpdateStore.buildStatePayload(
+          this,
+          UpdateStore.STATUS_ERROR,
+          "Gagal membuka pemasang APK: ${e.message ?: "error"}",
+        )
       )
     }
   }
@@ -414,7 +543,19 @@ class MainActivity : ComponentActivity() {
 
     WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
 
-    updateManager = UpdateManager(applicationContext, ::notifyWebUpdateEvent, ::handleInstallReady)
+    UpdateStore.cleanupIfInstalledOrStale(applicationContext)
+    updateManager = UpdateManager(applicationContext)
+    UpdateStore.addListener(updateEventListener)
+    ContextCompat.registerReceiver(
+      this,
+      installReadyReceiver,
+      IntentFilter(UpdateDownloadService.ACTION_INSTALL_READY),
+      ContextCompat.RECEIVER_NOT_EXPORTED,
+    )
+
+    if (intent?.getBooleanExtra(UpdateDownloadService.EXTRA_OPEN_UPDATE_DIALOG, false) == true) {
+      pendingOpenUpdateDialog = true
+    }
 
     assetLoader =
       WebViewAssetLoader.Builder()
@@ -473,6 +614,14 @@ class MainActivity : ComponentActivity() {
               // Keep navigation strictly locked inside the local appassets origin
               val host = request.url.host
               return host != APPASSETS_HOST
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+              super.onPageFinished(view, url)
+              webPageReady = true
+              if (pendingOpenUpdateDialog) {
+                openUpdateDialogInWeb()
+              }
             }
           }
 
@@ -537,23 +686,42 @@ class MainActivity : ComponentActivity() {
     }
   }
 
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    if (intent.getBooleanExtra(UpdateDownloadService.EXTRA_OPEN_UPDATE_DIALOG, false)) {
+      pendingOpenUpdateDialog = true
+      if (webPageReady) {
+        openUpdateDialogInWeb()
+      }
+    }
+  }
+
   override fun onResume() {
     super.onResume()
+    UpdateStore.isAppInForeground = true
+    installLaunchedThisResume = false
     webView.onResume()
     webView.resumeTimers()
     applyFullscreenMode()
+    maybeResumePendingInstallAfterPermission()
+    if (pendingOpenUpdateDialog && webPageReady) {
+      openUpdateDialogInWeb()
+    }
   }
 
   override fun onPause() {
+    UpdateStore.isAppInForeground = false
     webView.onPause()
     webView.pauseTimers()
     super.onPause()
   }
 
   override fun onDestroy() {
+    UpdateStore.removeListener(updateEventListener)
+    runCatching { unregisterReceiver(installReadyReceiver) }
     pendingPngBytes = null
     pendingPngFileName = null
-    pendingInstallFile = null
     if (::updateManager.isInitialized) {
       updateManager.shutdown()
     }
