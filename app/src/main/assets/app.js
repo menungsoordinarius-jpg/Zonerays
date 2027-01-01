@@ -171,6 +171,12 @@ transformControls.setSize(0.72);
 transformControls.setSpace('world');
 const transformHelper = transformControls.getHelper();
 transformHelper.name = '__zonerays_transform_helper__';
+transformHelper.traverse((child) => {
+  if (child.isMesh || child.isLine || child.isPoints) {
+    child.castShadow = false;
+    child.receiveShadow = false;
+  }
+});
 scene.add(transformHelper);
 
 let isDraggingTransform = false;
@@ -195,6 +201,8 @@ transformControls.addEventListener('mouseUp', () => {
   lastGizmoDragEndTime = performance.now();
   if (state.moveToolEnabled && state.selectedUuid && lightingState.shadows.enabled) {
     refreshModelBoundsForShadows();
+  } else if (lightingState.shadows.enabled && getSelectedPointLight()?.light.castShadow) {
+    updatePointLightShadows();
   }
 });
 
@@ -232,6 +240,9 @@ const LIGHTING_PRESETS = {
   },
 };
 const PRESET_ORDER = ['siang', 'sore', 'malam'];
+
+const MAX_SHADOW_POINT_LIGHTS = 2;
+const POINT_LIGHT_SHADOW_MAP_SIZE = 512;
 
 const lightingState = {
   preset: 'siang',
@@ -314,18 +325,26 @@ function rebuildGrid(size = 16) {
   axisLineZ = new THREE.Line(zGeo, new THREE.LineBasicMaterial({ color: 0x638a2c }));
   gridGroup.add(axisLineZ);
 
-  // Shadow-receiving floor stays independent of grid toggle so shadows remain visible
+  // Shadow-receiving dark gray floor stays independent of grid toggle so shadows & point lights remain visible
   if (shadowFloor) {
     scene.remove(shadowFloor);
     shadowFloor.geometry?.dispose?.();
     shadowFloor.material?.dispose?.();
   }
-  const floorGeo = new THREE.PlaneGeometry(clamped * 2.5, clamped * 2.5);
-  const floorMat = new THREE.ShadowMaterial({ color: 0x000000, opacity: 0.44 });
+  const floorGeo = new THREE.PlaneGeometry(gridSize, gridSize);
+  const floorMat = new THREE.MeshStandardMaterial({
+    color: 0x333333,
+    roughness: 0.92,
+    metalness: 0.0,
+    polygonOffset: true,
+    polygonOffsetFactor: 1,
+    polygonOffsetUnits: 1,
+  });
   shadowFloor = new THREE.Mesh(floorGeo, floorMat);
   shadowFloor.name = '__zonerays_shadow_floor__';
   shadowFloor.rotation.x = -Math.PI / 2;
-  shadowFloor.position.y = -0.001;
+  shadowFloor.position.y = -0.002;
+  shadowFloor.castShadow = false;
   shadowFloor.receiveShadow = true;
   shadowFloor.visible = lightingState.shadows.enabled;
   scene.add(shadowFloor);
@@ -500,6 +519,7 @@ const state = {
   modelCenter: new THREE.Vector3(0, 0.5, 0),
   modelRadius: 2.0,
   modelMaxDim: 3.0,
+  modelBox: new THREE.Box3(new THREE.Vector3(-1.5, 0, -1.5), new THREE.Vector3(1.5, 2, 1.5)),
   selectedUuid: null,
   activeRightTab: 'inspector', // 'inspector' | 'lighting'
   nodeMap: new Map(), // uuid -> THREE.Object3D
@@ -531,18 +551,27 @@ function showToast(message, variant = 'ok') {
 }
 
 // ---------- Lighting & Shadow Core ----------
+const shadowUpY = new THREE.Vector3(0, 1, 0);
+const shadowUpZ = new THREE.Vector3(0, 0, -1);
+const shadowLookMat = new THREE.Matrix4();
+const shadowViewMat = new THREE.Matrix4();
+const shadowFallbackBox = new THREE.Box3();
+const shadowCornerPts = Array.from({ length: 8 }, () => new THREE.Vector3());
+
 function updateSunAndShadowBounds() {
   const center = state.modelCenter;
-  const radius = Math.max(state.modelRadius, 1.5);
-  const maxDim = Math.max(state.modelMaxDim, 2.0);
+  const radius = Math.max(state.modelRadius, 0.25);
+  const maxDim = Math.max(state.modelMaxDim, 0.25);
 
   const az = THREE.MathUtils.degToRad(lightingState.sun.azimuth);
   const elRad = THREE.MathUtils.degToRad(lightingState.sun.elevation);
-  const dist = Math.max(radius * 3.8, 10);
+  const sinEl = Math.sin(elRad);
+  const cosEl = Math.cos(elRad);
+  const dist = Math.max(radius * 2.6, maxDim * 2.2, 6);
 
-  const x = center.x + dist * Math.cos(elRad) * Math.sin(az);
-  const y = center.y + dist * Math.sin(elRad);
-  const z = center.z + dist * Math.cos(elRad) * Math.cos(az);
+  const x = center.x + dist * cosEl * Math.sin(az);
+  const y = center.y + dist * sinEl;
+  const z = center.z + dist * cosEl * Math.cos(az);
 
   sunLight.position.set(x, y, z);
   sunLight.target.position.copy(center);
@@ -550,29 +579,176 @@ function updateSunAndShadowBounds() {
   sunLight.color.set(lightingState.sun.color);
   sunLight.intensity = lightingState.sun.intensity;
 
-  // Orthographic shadow frustum tightly fitted to model bounds
-  const halfExtent = Math.max(radius * 1.45, maxDim * 0.95, 1.8);
-  lightingState.shadows.halfExtent = halfExtent;
-  sunLight.shadow.camera.left = -halfExtent;
-  sunLight.shadow.camera.right = halfExtent;
-  sunLight.shadow.camera.top = halfExtent;
-  sunLight.shadow.camera.bottom = -halfExtent;
-  sunLight.shadow.camera.near = Math.max(0.1, dist - radius * 3.5);
-  sunLight.shadow.camera.far = dist + radius * 4.0 + halfExtent;
+  // Match Three.js directional shadow camera orientation to compute tight light-space bounds
+  const upVec = Math.abs(sinEl) > 0.995 ? shadowUpZ : shadowUpY;
+  sunLight.shadow.camera.up.copy(upVec);
+  shadowLookMat.lookAt(sunLight.position, center, upVec);
+  shadowLookMat.setPosition(sunLight.position);
+  shadowViewMat.copy(shadowLookMat).invert();
+
+  const box = state.modelBox && !state.modelBox.isEmpty()
+    ? state.modelBox
+    : shadowFallbackBox.setFromCenterAndSize(
+        center,
+        shadowCornerPts[0].set(maxDim, maxDim, maxDim),
+      );
+
+  const bx0 = box.min.x;
+  const by0 = box.min.y;
+  const bz0 = box.min.z;
+  const bx1 = box.max.x;
+  const by1 = box.max.y;
+  const bz1 = box.max.z;
+
+  shadowCornerPts[0].set(bx0, by0, bz0);
+  shadowCornerPts[1].set(bx0, by0, bz1);
+  shadowCornerPts[2].set(bx0, by1, bz0);
+  shadowCornerPts[3].set(bx0, by1, bz1);
+  shadowCornerPts[4].set(bx1, by0, bz0);
+  shadowCornerPts[5].set(bx1, by0, bz1);
+  shadowCornerPts[6].set(bx1, by1, bz0);
+  shadowCornerPts[7].set(bx1, by1, bz1);
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+  let maxFloorDepth = -Infinity;
+  const floorY = shadowFloor ? shadowFloor.position.y : -0.002;
+  const safeSinEl = Math.max(0.08, Math.abs(sinEl));
+
+  for (let i = 0; i < 8; i++) {
+    const p = shadowCornerPts[i];
+    const worldY = p.y;
+    p.applyMatrix4(shadowViewMat);
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+    if (p.z < minZ) minZ = p.z;
+    if (p.z > maxZ) maxZ = p.z;
+
+    const depthAtCorner = -p.z;
+    if (depthAtCorner > maxFloorDepth) maxFloorDepth = depthAtCorner;
+    // Extend depth far enough so cast shadows reach the floor plane even at low sun (5–15°)
+    if (sinEl > 0.01 && worldY > floorY) {
+      const rayToFloor = Math.min((worldY - floorY) / safeSinEl, maxDim * 14);
+      const hitDepth = depthAtCorner + rayToFloor;
+      if (hitDepth > maxFloorDepth) maxFloorDepth = hitDepth;
+    }
+  }
+
+  const spanX = Math.max(0.5, maxX - minX);
+  const spanY = Math.max(0.5, maxY - minY);
+  const padX = Math.max(spanX * 0.08, maxDim * 0.06);
+  const padY = Math.max(spanY * 0.08, maxDim * 0.06);
+
+  const camLeft = minX - padX;
+  const camRight = maxX + padX;
+  const camBottom = minY - padY;
+  const camTop = maxY + padY;
+  const camNear = Math.max(0.05, -maxZ - Math.max(maxDim * 0.12, 0.2));
+  const camFar = Math.max(camNear + 0.5, maxFloorDepth + Math.max(maxDim * 0.15, 0.25));
+
+  const frustumW = camRight - camLeft;
+  const frustumH = camTop - camBottom;
+  lightingState.shadows.halfExtent = Math.max(frustumW, frustumH) * 0.5;
+
+  sunLight.shadow.camera.left = camLeft;
+  sunLight.shadow.camera.right = camRight;
+  sunLight.shadow.camera.top = camTop;
+  sunLight.shadow.camera.bottom = camBottom;
+  sunLight.shadow.camera.near = camNear;
+  sunLight.shadow.camera.far = camFar;
   sunLight.shadow.camera.updateProjectionMatrix();
 
-  // Calibrated bias & normalBias scaled by texel size to eliminate acne stripes on flat boxes
-  const texelWorldSize = (halfExtent * 2) / lightingState.shadows.quality;
-  sunLight.shadow.bias = -0.0004;
-  sunLight.shadow.normalBias = Math.max(0.015, texelWorldSize * 1.4);
+  // Calibrate bias & normalBias from tight texel size and sun elevation to kill 5–15° acne without detaching base shadows
+  const texelWorldSize = Math.max(frustumW, frustumH) / lightingState.shadows.quality;
+  const clampedSinEl = Math.max(0.085, Math.abs(sinEl));
+  const lowAngleT = THREE.MathUtils.clamp((25 - lightingState.sun.elevation) / 20, 0, 1);
+  const angleFactor = 1.0 + lowAngleT * 1.15;
+  const baseNormalBias = texelWorldSize * (0.9 + 0.35 * (1 - clampedSinEl));
+  const maxNormalBias = Math.min(maxDim * 0.022, texelWorldSize * 2.8);
+  sunLight.shadow.normalBias = Math.min(maxNormalBias, Math.max(0.002, baseNormalBias * angleFactor));
+
+  const depthRange = Math.max(0.5, camFar - camNear);
+  const targetWorldBias = texelWorldSize * (0.35 + lowAngleT * 0.55);
+  sunLight.shadow.bias = -THREE.MathUtils.clamp(targetWorldBias / depthRange, 0.0001, 0.0008);
   sunLight.shadow.radius = 2;
 
   if (lightingState.shadows.enabled) {
     renderer.shadowMap.needsUpdate = true;
   }
 
-  const areaSize = (halfExtent * 2).toFixed(1);
-  el.shadowInfoArea.textContent = `${areaSize}×${areaSize} m`;
+  el.shadowInfoArea.textContent = `${frustumW.toFixed(1)}×${frustumH.toFixed(1)} m`;
+}
+
+function updatePointLightShadows() {
+  const shadowsOn = lightingState.shadows.enabled;
+  const radius = Math.max(state.modelRadius, 0.25);
+  const maxDim = Math.max(state.modelMaxDim, 0.25);
+  let castStateChanged = false;
+
+  for (let i = 0; i < lightingState.pointLights.length; i++) {
+    const item = lightingState.pointLights[i];
+    const shouldCast = Boolean(shadowsOn && i < MAX_SHADOW_POINT_LIGHTS);
+    if (item.light.castShadow !== shouldCast) {
+      item.light.castShadow = shouldCast;
+      castStateChanged = true;
+    }
+
+    if (shouldCast) {
+      if (
+        item.light.shadow.mapSize.x !== POINT_LIGHT_SHADOW_MAP_SIZE ||
+        item.light.shadow.mapSize.y !== POINT_LIGHT_SHADOW_MAP_SIZE
+      ) {
+        item.light.shadow.map?.dispose();
+        item.light.shadow.map = null;
+        item.light.shadow.mapSize.set(POINT_LIGHT_SHADOW_MAP_SIZE, POINT_LIGHT_SHADOW_MAP_SIZE);
+      }
+
+      const lightToCenter = item.light.position.distanceTo(state.modelCenter);
+      const shadowNear = Math.max(0.04, Math.min(0.25, maxDim * 0.03, lightToCenter * 0.25 || 0.25));
+      const maxReach = Math.max(lightToCenter + radius * 2.5, maxDim * 3.5);
+      const shadowFar = item.distance > 0
+        ? Math.max(shadowNear + 1.0, Math.min(item.distance, maxReach * 1.5))
+        : Math.max(shadowNear + 1.0, maxReach);
+
+      if (item.light.shadow.camera.near !== shadowNear || item.light.shadow.camera.far !== shadowFar) {
+        item.light.shadow.camera.near = shadowNear;
+        item.light.shadow.camera.far = shadowFar;
+        item.light.shadow.camera.updateProjectionMatrix();
+      }
+
+      // Cube shadow face texel estimate at model distance (90° FOV per face -> 2*d / 512)
+      const plTexelSize = (2 * Math.max(lightToCenter, radius * 0.8)) / POINT_LIGHT_SHADOW_MAP_SIZE;
+      item.light.shadow.bias = -THREE.MathUtils.clamp(
+        (plTexelSize * 0.35) / Math.max(0.5, shadowFar - shadowNear),
+        0.00015,
+        0.0008,
+      );
+      item.light.shadow.normalBias = Math.max(
+        0.002,
+        Math.min(maxDim * 0.024, plTexelSize * 1.6),
+      );
+      item.light.shadow.radius = 2;
+    } else if (item.light.shadow.map) {
+      item.light.shadow.map.dispose();
+      item.light.shadow.map = null;
+    }
+
+    item.marker.castShadow = false;
+    item.marker.receiveShadow = false;
+    item.halo.castShadow = false;
+    item.halo.receiveShadow = false;
+  }
+
+  if (shadowsOn && lightingState.pointLights.length > 0) {
+    renderer.shadowMap.needsUpdate = true;
+  }
+  return castStateChanged;
 }
 
 function updateHemisphereLight() {
@@ -610,7 +786,9 @@ function applyShadowSettings(notify = false) {
   }
 
   updateSunAndShadowBounds();
+  updatePointLightShadows();
   refreshSceneMaterialsForLighting();
+  renderPointLightUi();
   renderer.shadowMap.needsUpdate = true;
 
   // Sync UI
@@ -624,7 +802,14 @@ function applyShadowSettings(notify = false) {
   });
 
   if (notify) {
-    showToast(enabled ? `Bayangan aktif (${res}px)` : 'Bayangan dimatikan', 'ok');
+    if (enabled && lightingState.pointLights.length > MAX_SHADOW_POINT_LIGHTS) {
+      showToast(
+        `Bayangan aktif (${res}px). Maksimal ${MAX_SHADOW_POINT_LIGHTS} PointLight berbayang demi performa.`,
+        'error',
+      );
+    } else {
+      showToast(enabled ? `Bayangan aktif (${res}px)` : 'Bayangan dimatikan', 'ok');
+    }
   }
 }
 
@@ -731,6 +916,12 @@ function syncTransformAttachment() {
     transformControls.detach();
     transformHelper.visible = false;
   }
+  transformHelper.traverse((child) => {
+    if (child.isMesh || child.isLine || child.isPoints) {
+      child.castShadow = false;
+      child.receiveShadow = false;
+    }
+  });
 }
 
 function updateSelectedPointLightPosUi() {
@@ -764,7 +955,9 @@ function refreshModelBoundsForShadows() {
   state.modelMaxDim = Math.max(size.x, size.y, size.z, 0.1);
   const sphere = box.getBoundingSphere(new THREE.Sphere());
   state.modelRadius = Math.max(sphere.radius, 0.1);
+  state.modelBox.copy(box);
   updateSunAndShadowBounds();
+  updatePointLightShadows();
   if (lightingState.shadows.enabled) {
     renderer.shadowMap.needsUpdate = true;
   }
@@ -777,6 +970,15 @@ transformControls.addEventListener('objectChange', () => {
   const selLight = getSelectedPointLight();
   if (selLight && target === selLight.light) {
     updateSelectedPointLightPosUi();
+    if (lightingState.shadows.enabled && selLight.light.castShadow) {
+      const now = performance.now();
+      if (now - lastShadowBoundsUpdate >= 80) {
+        lastShadowBoundsUpdate = now;
+        updatePointLightShadows();
+      } else {
+        renderer.shadowMap.needsUpdate = true;
+      }
+    }
     return;
   }
 
@@ -811,7 +1013,8 @@ function renderPointLightUi() {
     return;
   }
 
-  for (const item of lightingState.pointLights) {
+  for (let idx = 0; idx < lightingState.pointLights.length; idx++) {
+    const item = lightingState.pointLights[idx];
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'pl-item';
@@ -825,6 +1028,35 @@ function renderPointLightUi() {
     name.className = 'pl-item-name';
     name.textContent = item.name;
 
+    if (lightingState.shadows.enabled && idx < MAX_SHADOW_POINT_LIGHTS) {
+      const badge = document.createElement('span');
+      badge.textContent = 'Berat';
+      badge.title = 'Bayangan PointLight aktif (berat untuk performa)';
+      badge.style.fontSize = '10px';
+      badge.style.lineHeight = '1';
+      badge.style.padding = '2px 5px';
+      badge.style.marginLeft = '4px';
+      badge.style.borderRadius = '4px';
+      badge.style.background = '#92400e';
+      badge.style.color = '#fef3c7';
+      badge.style.fontWeight = '600';
+      badge.style.verticalAlign = 'middle';
+      name.appendChild(badge);
+    } else if (lightingState.shadows.enabled && idx >= MAX_SHADOW_POINT_LIGHTS) {
+      const badge = document.createElement('span');
+      badge.textContent = 'Tanpa bayangan';
+      badge.title = `Maksimal ${MAX_SHADOW_POINT_LIGHTS} PointLight berbayang`;
+      badge.style.fontSize = '10px';
+      badge.style.lineHeight = '1';
+      badge.style.padding = '2px 5px';
+      badge.style.marginLeft = '4px';
+      badge.style.borderRadius = '4px';
+      badge.style.background = '#3f3f46';
+      badge.style.color = '#d4d4d8';
+      badge.style.verticalAlign = 'middle';
+      name.appendChild(badge);
+    }
+
     const meta = document.createElement('span');
     meta.className = 'pl-item-meta';
     meta.textContent = `${item.intensity.toFixed(1)} | ${item.distance === 0 ? '∞' : `${item.distance.toFixed(0)}m`}`;
@@ -832,6 +1064,14 @@ function renderPointLightUi() {
     btn.append(dot, name, meta);
     btn.addEventListener('click', () => selectPointLight(item.id));
     el.plList.appendChild(btn);
+  }
+
+  if (lightingState.shadows.enabled && lightingState.pointLights.length > MAX_SHADOW_POINT_LIGHTS) {
+    const note = document.createElement('p');
+    note.className = 'hint-micro';
+    note.style.color = '#fbbf24';
+    note.textContent = `Batas bayangan: maksimal ${MAX_SHADOW_POINT_LIGHTS} PointLight berbayang demi performa.`;
+    el.plList.appendChild(note);
   }
 
   if (sel) {
@@ -878,6 +1118,8 @@ function addPointLight() {
   });
   const marker = new THREE.Mesh(plMarkerGeo, markerMat);
   marker.userData.pointLightId = id;
+  marker.castShadow = false;
+  marker.receiveShadow = false;
   light.add(marker);
 
   const haloMat = new THREE.MeshBasicMaterial({
@@ -888,6 +1130,8 @@ function addPointLight() {
   });
   const halo = new THREE.Mesh(plHaloGeo, haloMat);
   halo.visible = false;
+  halo.castShadow = false;
+  halo.receiveShadow = false;
   marker.add(halo);
 
   pointLightsGroup.add(light);
@@ -910,10 +1154,19 @@ function addPointLight() {
     el.plDistance.max = String(Math.ceil(defaultDistance * 1.5));
   }
 
+  updatePointLightShadows();
   refreshSceneMaterialsForLighting();
   setRightTab('lighting');
   renderPointLightUi();
-  showToast(`${entry.name} ditambahkan`, 'ok');
+
+  if (lightingState.shadows.enabled && lightingState.pointLights.length > MAX_SHADOW_POINT_LIGHTS) {
+    showToast(
+      `Maksimal ${MAX_SHADOW_POINT_LIGHTS} PointLight berbayang demi performa. ${entry.name} tidak menghasilkan bayangan.`,
+      'error',
+    );
+  } else {
+    showToast(`${entry.name} ditambahkan`, 'ok');
+  }
 }
 
 function selectPointLight(id) {
@@ -937,6 +1190,7 @@ function deleteSelectedPointLight() {
       ? lightingState.pointLights[lightingState.pointLights.length - 1].id
       : null;
 
+  updatePointLightShadows();
   refreshSceneMaterialsForLighting();
   renderPointLightUi();
   showToast(`${sel.name} dihapus`, 'ok');
@@ -1157,6 +1411,7 @@ function frameObject(obj, animate = false) {
   state.modelCenter.copy(center);
   state.modelRadius = radius;
   state.modelMaxDim = maxDim;
+  state.modelBox.copy(box);
 
   const fovRad = THREE.MathUtils.degToRad(camera.fov);
   const fitHeightDist = radius / Math.sin(fovRad / 2);
@@ -1183,8 +1438,9 @@ function frameObject(obj, animate = false) {
   rebuildGrid(gridSize);
   gridGroup.visible = state.gridVisible;
 
-  // Refit directional sun & shadow map area to the loaded model
+  // Refit directional sun & point light shadow maps to the loaded model
   updateSunAndShadowBounds();
+  updatePointLightShadows();
   syncTransformAttachment();
 
   if (animate) {
@@ -2145,6 +2401,9 @@ el.plDistance.addEventListener('input', (e) => {
   el.plDistanceVal.textContent = val === 0 ? '∞' : `${val.toFixed(1)} m`;
   const activeMeta = el.plList.querySelector('.pl-item.is-selected .pl-item-meta');
   if (activeMeta) activeMeta.textContent = `${sel.intensity.toFixed(1)} | ${val === 0 ? '∞' : `${val.toFixed(0)}m`}`;
+  if (lightingState.shadows.enabled && sel.light.castShadow) {
+    updatePointLightShadows();
+  }
 });
 
 // Shadow Controls Wiring

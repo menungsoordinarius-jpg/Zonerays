@@ -16,8 +16,8 @@ android {
     applicationId = "com.sanny.zonerays"
     minSdk = 24
     targetSdk = 37
-    versionCode = 7
-    versionName = "3.1.0"
+    versionCode = 8
+    versionName = "3.2.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
