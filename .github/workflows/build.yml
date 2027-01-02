@@ -109,7 +109,8 @@ jobs:
           else
             gh release create "$TAG" hasil/zonerays.apk hasil/version.json \
               --title "Zonerays $TAG" \
-              --notes "Rilis otomatis Zonerays $TAG (versionCode $VERSION_CODE)"
+              --notes "Rilis otomatis Zonerays $TAG (versionCode $VERSION_CODE)" \
+              --latest
           fi
 
       - uses: actions/upload-artifact@v4

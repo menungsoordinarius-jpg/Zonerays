@@ -787,3 +787,229 @@ details.panel-btn {
   margin-top: 6px;
   font-size: 12px;
 }
+
+/* ===== Daftar Objek: Tombol Titik Tiga, Menu Pop-up & Dialog Details ===== */
+.tree-row {
+  padding-right: 4px;
+}
+
+.tree-more-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 22px;
+  margin-left: 2px;
+  padding: 0;
+  flex-shrink: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #b8b8be;
+  cursor: pointer;
+}
+
+.tree-more-btn:hover,
+.tree-more-btn:active,
+.tree-more-btn.is-open {
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+}
+
+.tree-more-btn svg {
+  width: 14px;
+  height: 14px;
+  display: block;
+}
+
+.tree-context-menu {
+  position: fixed;
+  z-index: 10003;
+  min-width: 132px;
+  padding: 4px 0;
+  background: #242427;
+  border: 1px solid #444;
+  border-radius: 6px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.5);
+  color: #e0e0e0;
+  font: 12px sans-serif;
+}
+
+.tree-context-menu button {
+  display: block;
+  width: 100%;
+  padding: 8px 12px;
+  border: 0;
+  background: transparent;
+  color: #e0e0e0;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tree-context-menu button:hover,
+.tree-context-menu button:active {
+  background: #3e3e42;
+  color: #fff;
+}
+
+.details-dialog-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 10004;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.55);
+}
+
+.details-dialog {
+  width: min(320px, calc(100vw - 32px));
+  max-height: min(78vh, 520px);
+  background: #242427;
+  border: 1px solid #444;
+  border-radius: 10px;
+  padding: 14px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  color: #ddd;
+  font: 12px sans-serif;
+  box-sizing: border-box;
+}
+
+.details-dialog-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.details-type-badge {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #334d80;
+  color: #e6efff;
+  font-size: 10px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.details-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.details-dialog-body .inspector-card {
+  margin-bottom: 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #303030;
+  border: 1px solid #3e3e42;
+}
+
+.details-dialog-body .inspector-card-title {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #9ca3af;
+  margin-bottom: 5px;
+}
+
+.details-dialog-body .inspector-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.details-dialog-body .obj-name-value {
+  color: #fff;
+  font-size: 13px;
+  font-weight: 600;
+  word-break: break-word;
+}
+
+.details-dialog-body .obj-path-value {
+  color: #9ca3af;
+  font-size: 11px;
+  word-break: break-word;
+}
+
+.details-dialog-body .kv-label,
+.details-dialog-body .vec3-label {
+  color: #b8b8be;
+}
+
+.details-dialog-body .kv-value.is-highlight {
+  color: #93c5fd;
+  font-weight: 600;
+}
+
+.details-dialog-body .vec3-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+}
+
+.details-dialog-body .vec3-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.details-dialog-body .axis-pill {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: #242427;
+  font-variant-numeric: tabular-nums;
+}
+
+.details-dialog-body .axis-key.x { color: #f87171; font-weight: 700; }
+.details-dialog-body .axis-key.y { color: #4ade80; font-weight: 700; }
+.details-dialog-body .axis-key.z { color: #60a5fa; font-weight: 700; }
+
+.details-dialog-body .mat-item {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 4px 0;
+}
+
+.details-dialog-body .mat-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.details-dialog-body .mat-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  flex-shrink: 0;
+}
+
+.details-dialog-body .mat-name {
+  color: #fff;
+  font-weight: 600;
+}
+
+.details-dialog-body .tex-tag {
+  font-size: 10px;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: #3e3e42;
+  color: #e0e0e0;
+}
+
+.details-dialog-body .tex-tag.is-none {
+  color: #9ca3af;
+}

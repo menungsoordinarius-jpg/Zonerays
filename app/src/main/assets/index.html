@@ -144,16 +144,13 @@
           <path d="M10 3q1 6 7 7-6 1-7 7-1-6-7-7 6-1 7-7z" /><path d="M18 14q.5 3 3 3.5-2.5.5-3 3.5-.5-3-3-3.5 2.5-.5 3-3.5z" /></svg>
       </button>
 
-      <!-- Ikon (Merah) -->
-      <button type="button" class="side-btn" data-target="inspector-panel-wrap" id="tab-inspector" aria-label="Inspektor" title="Inspektor">
-        <svg viewBox="0 0 24 24" fill="none" stroke="#e0606a" stroke-width="2" stroke-linecap="round"><path d="M3 18h18M6 18a6 6 0 0 1 12 0" /><path d="M12 5v3M4.5 9l2 2M19.5 9l-2 2" /></svg>
-      </button>
     </div>
 
+    <button type="button" id="tab-inspector" hidden></button>
     <button type="button" id="tab-lighting" hidden></button>
-    <div class="panel-tab" id="inspector-panel-wrap" hidden>
+    <div id="inspector-panel-wrap" hidden>
       <span id="selected-type-badge" hidden></span>
-      <div id="inspector-body"><p class="kosong">Belum ada objek dipilih</p></div>
+      <div id="inspector-body" hidden></div>
     </div>
     <div id="lighting-panel-wrap">
     <div class="panel-tab is-open" id="panel-0">
@@ -311,15 +308,30 @@
     </div>
   </div>
 
+  <div id="tree-context-menu" class="tree-context-menu" role="menu" hidden></div>
+
+  <div id="object-details-overlay" class="details-dialog-overlay" hidden>
+    <div class="details-dialog" role="dialog" aria-modal="true" aria-labelledby="object-details-title">
+      <div class="details-dialog-header">
+        <div class="render-dialog-title" id="object-details-title">Details</div>
+        <span id="object-details-type-badge" class="details-type-badge" hidden></span>
+      </div>
+      <div id="object-details-body" class="details-dialog-body"></div>
+      <div class="render-dialog-actions">
+        <button type="button" id="object-details-close-btn" class="render-btn">Tutup</button>
+      </div>
+    </div>
+  </div>
+
   <script>
-    const sideBtns = document.querySelectorAll('.panel-right .side-btn');
+    const sideBtns = document.querySelectorAll('.panel-right .menu .side-btn');
     const panelTabs = document.querySelectorAll('.panel-right .panel-tab');
 
     sideBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
         const targetId = btn.dataset.target;
 
-        // Pindahkan tanda aktif ke ikon yang ditekan
+        // Pindahkan tanda aktif ke satu ikon yang ditekan
         sideBtns.forEach((b) => b.classList.remove('is-active'));
         btn.classList.add('is-active');
 
@@ -328,8 +340,7 @@
           tab.classList.toggle('is-open', tab.id === targetId);
         });
 
-        // Beri tahu app.js kalau yang dibuka panel pencahayaan
-        if (targetId !== 'inspector-panel-wrap') document.getElementById('tab-lighting').click();
+        document.getElementById('tab-lighting').click();
       });
     });
   </script>

@@ -61,6 +61,11 @@ const el = {
   lightingPanelWrap: document.getElementById('lighting-panel-wrap'),
   selectedTypeBadge: document.getElementById('selected-type-badge'),
   inspectorBody: document.getElementById('inspector-body'),
+  treeContextMenu: document.getElementById('tree-context-menu'),
+  objectDetailsOverlay: document.getElementById('object-details-overlay'),
+  objectDetailsTypeBadge: document.getElementById('object-details-type-badge'),
+  objectDetailsBody: document.getElementById('object-details-body'),
+  objectDetailsCloseBtn: document.getElementById('object-details-close-btn'),
   statusDot: document.getElementById('status-dot'),
   statusFilename: document.getElementById('status-filename'),
   statusMetaSep: document.getElementById('status-meta-sep'),
@@ -656,7 +661,7 @@ const state = {
   modelMaxDim: 3.0,
   modelBox: new THREE.Box3(new THREE.Vector3(-1.5, 0, -1.5), new THREE.Vector3(1.5, 2, 1.5)),
   selectedUuid: null,
-  activeRightTab: 'inspector', // 'inspector' | 'lighting'
+  activeRightTab: 'lighting',
   nodeMap: new Map(), // uuid -> THREE.Object3D
   expandedUuids: new Set(),
   originalMaterials: new Map(), // mesh.uuid -> Material | Material[]
@@ -1468,17 +1473,20 @@ function deleteSelectedPointLight() {
   showToast(`${sel.name} dihapus`, 'ok');
 }
 
-function setRightTab(tabName) {
-  state.activeRightTab = tabName === 'lighting' ? 'lighting' : 'inspector';
-  const isLighting = state.activeRightTab === 'lighting';
+function setRightTab(_tabName) {
+  state.activeRightTab = 'lighting';
 
-  el.tabInspector.classList.toggle('is-active', !isLighting);
-  el.tabInspector.setAttribute('aria-selected', String(!isLighting));
-  el.tabLighting.classList.toggle('is-active', isLighting);
-  el.tabLighting.setAttribute('aria-selected', String(isLighting));
+  if (el.tabInspector) {
+    el.tabInspector.classList.remove('is-active');
+    el.tabInspector.setAttribute('aria-selected', 'false');
+  }
+  if (el.tabLighting) {
+    el.tabLighting.classList.add('is-active');
+    el.tabLighting.setAttribute('aria-selected', 'true');
+  }
 
-  el.inspectorPanelWrap.hidden = isLighting;
-  el.lightingPanelWrap.hidden = !isLighting;
+  if (el.inspectorPanelWrap) el.inspectorPanelWrap.hidden = true;
+  if (el.lightingPanelWrap) el.lightingPanelWrap.hidden = false;
 
   syncTransformAttachment();
 }
@@ -1492,6 +1500,7 @@ renderPointLightUi();
 
 // ---------- Resize Handling ----------
 function handleResize() {
+  closeTreeContextMenu();
   invalidateManualPreview();
   const rect = el.viewportWrap.getBoundingClientRect();
   const w = Math.max(1, Math.floor(rect.width));
@@ -1992,7 +2001,102 @@ function createNodeIconSvg(obj) {
   return svg;
 }
 
+// Extensible menu items for each hierarchy row's three-dots popup (future: Cut, Copy, Paste)
+const TREE_CONTEXT_MENU_ITEMS = [
+  {
+    id: 'details',
+    label: 'Details',
+    action: (obj) => openObjectDetailsDialog(obj),
+  },
+];
+
+let activeTreeMenuBtn = null;
+let activeDetailsObjUuid = null;
+
+function closeTreeContextMenu() {
+  if (activeTreeMenuBtn) {
+    activeTreeMenuBtn.classList.remove('is-open');
+    activeTreeMenuBtn.setAttribute('aria-expanded', 'false');
+    activeTreeMenuBtn = null;
+  }
+  if (el.treeContextMenu) {
+    el.treeContextMenu.hidden = true;
+    el.treeContextMenu.replaceChildren();
+  }
+}
+
+function openTreeContextMenu(obj, anchorBtn) {
+  if (!el.treeContextMenu || !obj || !anchorBtn) return;
+
+  if (activeTreeMenuBtn === anchorBtn && !el.treeContextMenu.hidden) {
+    closeTreeContextMenu();
+    return;
+  }
+
+  closeTreeContextMenu();
+  el.treeContextMenu.replaceChildren();
+
+  for (const item of TREE_CONTEXT_MENU_ITEMS) {
+    const menuBtn = document.createElement('button');
+    menuBtn.type = 'button';
+    menuBtn.role = 'menuitem';
+    menuBtn.textContent = item.label;
+    menuBtn.dataset.action = item.id;
+    if (item.disabled) menuBtn.disabled = true;
+    menuBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeTreeContextMenu();
+      item.action(obj);
+    });
+    el.treeContextMenu.appendChild(menuBtn);
+  }
+
+  el.treeContextMenu.style.left = '0px';
+  el.treeContextMenu.style.top = '0px';
+  el.treeContextMenu.hidden = false;
+
+  const anchorRect = anchorBtn.getBoundingClientRect();
+  const menuRect = el.treeContextMenu.getBoundingClientRect();
+  const pad = 8;
+
+  let left = anchorRect.right - menuRect.width;
+  if (left < pad) left = pad;
+  if (left + menuRect.width > window.innerWidth - pad) {
+    left = Math.max(pad, window.innerWidth - menuRect.width - pad);
+  }
+
+  let top = anchorRect.bottom + 4;
+  if (top + menuRect.height > window.innerHeight - pad) {
+    top = anchorRect.top - menuRect.height - 4;
+  }
+  if (top < pad) top = pad;
+
+  el.treeContextMenu.style.left = `${Math.round(left)}px`;
+  el.treeContextMenu.style.top = `${Math.round(top)}px`;
+
+  activeTreeMenuBtn = anchorBtn;
+  anchorBtn.classList.add('is-open');
+  anchorBtn.setAttribute('aria-expanded', 'true');
+}
+
+function closeObjectDetailsDialog() {
+  activeDetailsObjUuid = null;
+  inspectorPosRefs = null;
+  if (el.objectDetailsOverlay) {
+    el.objectDetailsOverlay.hidden = true;
+  }
+}
+
+function openObjectDetailsDialog(obj) {
+  if (!obj || !el.objectDetailsOverlay) return;
+  closeTreeContextMenu();
+  activeDetailsObjUuid = obj.uuid;
+  renderObjectDetails(obj);
+  el.objectDetailsOverlay.hidden = false;
+}
+
 function renderHierarchy() {
+  closeTreeContextMenu();
   el.hierarchyList.replaceChildren();
 
   if (!state.modelRoot || state.modelRoot.children.length === 0) {
@@ -2065,9 +2169,27 @@ function renderHierarchy() {
       row.appendChild(tris);
     }
 
+    const moreBtn = document.createElement('button');
+    moreBtn.type = 'button';
+    moreBtn.className = 'tree-more-btn';
+    moreBtn.title = 'Opsi';
+    moreBtn.setAttribute('aria-label', `Opsi ${getObjectDisplayName(obj)}`);
+    moreBtn.setAttribute('aria-haspopup', 'menu');
+    moreBtn.setAttribute('aria-expanded', 'false');
+    moreBtn.innerHTML = '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="8" cy="3.2" r="1.35"/><circle cx="8" cy="8" r="1.35"/><circle cx="8" cy="12.8" r="1.35"/></svg>';
+    moreBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      selectObject(obj.uuid, { skipScroll: true });
+      const freshBtn = el.hierarchyList.querySelector(
+        `.tree-row[data-uuid="${CSS.escape(obj.uuid)}"] .tree-more-btn`,
+      ) || moreBtn;
+      openTreeContextMenu(obj, freshBtn);
+    });
+    row.appendChild(moreBtn);
+
     row.addEventListener('click', () => {
+      closeTreeContextMenu();
       selectObject(obj.uuid);
-      setRightTab('inspector');
     });
     frag.appendChild(row);
 
@@ -2146,55 +2268,40 @@ function makeCard(titleText) {
   return { card, body };
 }
 
-function renderInspector(obj) {
+function renderObjectDetails(obj) {
   inspectorPosRefs = null;
-  el.inspectorBody.replaceChildren();
+  if (!el.objectDetailsBody) return;
+  el.objectDetailsBody.replaceChildren();
 
   if (!obj) {
-    el.selectedTypeBadge.hidden = true;
-    if (!state.modelRoot) {
-      el.inspectorBody.innerHTML = `
-        <div class="empty-state">
-          <svg class="empty-icon" viewBox="0 0 24 24" aria-hidden="true">
-            <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.4" />
-            <line x1="12" y1="8" x2="12" y2="8.01" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
-            <line x1="12" y1="11.5" x2="12" y2="16" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
-          </svg>
-          <p class="empty-title">Tidak ada objek dipilih</p>
-          <p class="empty-sub">Klik objek di viewport atau daftar hierarki untuk melihat detailnya</p>
-        </div>
-      `;
-      return;
-    }
+    if (el.objectDetailsTypeBadge) el.objectDetailsTypeBadge.hidden = true;
+    return;
+  }
 
+  const isModelRoot = Boolean(state.modelRoot && obj === state.modelRoot.children[0]);
+  const typeLabel = isModelRoot ? 'Model' : getObjectTypeLabel(obj);
+  if (el.objectDetailsTypeBadge) {
+    el.objectDetailsTypeBadge.textContent = typeLabel;
+    el.objectDetailsTypeBadge.hidden = false;
+  }
+
+  if (isModelRoot) {
     const summary = makeCard('RINGKASAN MODEL');
     summary.body.append(
       makeKvRow('Objek', fmtInt(state.modelStats.objects)),
       makeKvRow('Mesh', fmtInt(state.modelStats.meshes)),
       makeKvRow('Total Segitiga', fmtInt(state.modelStats.triangles), true),
-      makeKvRow('Tekstur Unik', fmtInt(state.modelStats.textures))
+      makeKvRow('Tekstur Unik', fmtInt(state.modelStats.textures)),
     );
-    el.inspectorBody.appendChild(summary.card);
-
-    const tip = document.createElement('p');
-    tip.className = 'empty-sub';
-    tip.style.textAlign = 'center';
-    tip.style.maxWidth = 'none';
-    tip.style.padding = '8px 6px';
-    tip.textContent = 'Klik kiri objek pada viewport atau pilih dari Hierarki.';
-    el.inspectorBody.appendChild(tip);
-    return;
+    el.objectDetailsBody.appendChild(summary.card);
   }
-
-  const typeLabel = getObjectTypeLabel(obj);
-  el.selectedTypeBadge.textContent = typeLabel;
-  el.selectedTypeBadge.hidden = false;
 
   const idCard = makeCard('OBJEK');
   const nameEl = document.createElement('div');
   nameEl.className = 'obj-name-value';
   nameEl.textContent = getObjectDisplayName(obj);
   idCard.body.appendChild(nameEl);
+  idCard.body.appendChild(makeKvRow('Tipe', typeLabel));
 
   const chain = [];
   let p = obj.parent;
@@ -2208,7 +2315,7 @@ function renderInspector(obj) {
     pathEl.textContent = chain.join(' / ');
     idCard.body.appendChild(pathEl);
   }
-  el.inspectorBody.appendChild(idCard.card);
+  el.objectDetailsBody.appendChild(idCard.card);
 
   obj.updateWorldMatrix(true, false);
   const worldPos = new THREE.Vector3();
@@ -2227,9 +2334,9 @@ function renderInspector(obj) {
   txCard.body.append(
     posRow,
     makeVec3Row('Rotasi', rx, ry, rz, 1),
-    makeVec3Row('Skala', obj.scale.x, obj.scale.y, obj.scale.z, 2)
+    makeVec3Row('Skala', obj.scale.x, obj.scale.y, obj.scale.z, 2),
   );
-  el.inspectorBody.appendChild(txCard.card);
+  el.objectDetailsBody.appendChild(txCard.card);
 
   const stats = obj.isMesh
     ? { triangles: getMeshTriangles(obj), vertices: getMeshVertices(obj), meshCount: 1 }
@@ -2237,7 +2344,7 @@ function renderInspector(obj) {
   const geoCard = makeCard('GEOMETRI');
   geoCard.body.append(
     makeKvRow('Segitiga', fmtInt(stats.triangles), true),
-    makeKvRow('Vertex', fmtInt(stats.vertices))
+    makeKvRow('Vertex', fmtInt(stats.vertices)),
   );
   if (!obj.isMesh) {
     geoCard.body.append(makeKvRow('Mesh Anak', fmtInt(stats.meshCount)));
@@ -2248,7 +2355,7 @@ function renderInspector(obj) {
     const sz = bbox.getSize(new THREE.Vector3());
     geoCard.body.append(makeKvRow('Ukuran (m)', `${fmtNum(sz.x, 2)} × ${fmtNum(sz.y, 2)} × ${fmtNum(sz.z, 2)}`));
   }
-  el.inspectorBody.appendChild(geoCard.card);
+  el.objectDetailsBody.appendChild(geoCard.card);
 
   const matSet = new Set();
   if (obj.isMesh) {
@@ -2305,12 +2412,26 @@ function renderInspector(obj) {
       box.appendChild(texTags);
       matCard.body.appendChild(box);
     }
-    el.inspectorBody.appendChild(matCard.card);
+    el.objectDetailsBody.appendChild(matCard.card);
+  }
+}
+
+function renderInspector(obj) {
+  if (!el.objectDetailsOverlay || el.objectDetailsOverlay.hidden) {
+    inspectorPosRefs = null;
+    return;
+  }
+  if (!obj) {
+    closeObjectDetailsDialog();
+    return;
+  }
+  if (activeDetailsObjUuid === obj.uuid) {
+    renderObjectDetails(obj);
   }
 }
 
 // ---------- Object Selection ----------
-function selectObject(uuid) {
+function selectObject(uuid, options = {}) {
   invalidateManualPreview();
   state.selectedUuid = uuid;
   const obj = uuid ? state.nodeMap.get(uuid) || null : null;
@@ -2328,7 +2449,7 @@ function selectObject(uuid) {
   renderInspector(obj);
   syncTransformAttachment();
 
-  if (obj) {
+  if (obj && !options.skipScroll) {
     const activeRow = el.hierarchyList.querySelector(`.tree-row.is-selected`);
     activeRow?.scrollIntoView({ block: 'nearest' });
   }
@@ -2571,13 +2692,40 @@ el.toggleRightPanel.addEventListener('click', () => {
   el.toggleRightPanel.setAttribute('aria-pressed', String(!collapsed));
 });
 
-el.tabInspector.addEventListener('click', () => setRightTab('inspector'));
-el.tabLighting.addEventListener('click', () => setRightTab('lighting'));
+el.tabInspector?.addEventListener('click', () => setRightTab('lighting'));
+el.tabLighting?.addEventListener('click', () => setRightTab('lighting'));
 
-document.querySelectorAll('.panel-right .side-btn').forEach((btn) => {
+document.querySelectorAll('.panel-right .menu .side-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
     setTimeout(() => syncTransformAttachment(), 0);
   });
+});
+
+el.hierarchyList.addEventListener('scroll', () => {
+  closeTreeContextMenu();
+}, { passive: true });
+
+document.addEventListener('pointerdown', (e) => {
+  if (!el.treeContextMenu || el.treeContextMenu.hidden) return;
+  const target = e.target;
+  if (
+    target instanceof Node &&
+    (el.treeContextMenu.contains(target) ||
+      (target instanceof Element && target.closest('.tree-more-btn')))
+  ) {
+    return;
+  }
+  closeTreeContextMenu();
+});
+
+el.objectDetailsCloseBtn?.addEventListener('click', () => {
+  closeObjectDetailsDialog();
+});
+
+el.objectDetailsOverlay?.addEventListener('click', (e) => {
+  if (e.target === el.objectDetailsOverlay) {
+    closeObjectDetailsDialog();
+  }
 });
 
 el.toolMove?.addEventListener('click', () => {
@@ -2769,6 +2917,8 @@ window.addEventListener('keydown', (e) => {
   } else if (e.key.toLowerCase() === 'w') {
     el.toggleWireframe.click();
   } else if (e.key === 'Escape') {
+    closeTreeContextMenu();
+    closeObjectDetailsDialog();
     if (el.updateDialogOverlay && !el.updateDialogOverlay.hidden) {
       closeUpdateDialog();
     }
