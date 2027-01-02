@@ -151,6 +151,7 @@ renderer.toneMappingExposure = 1.05;
 renderer.shadowMap.enabled = false;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
+let activeTreeMenuBtn = null;
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x3d3d3d);
 
@@ -2010,7 +2011,6 @@ const TREE_CONTEXT_MENU_ITEMS = [
   },
 ];
 
-let activeTreeMenuBtn = null;
 let activeDetailsObjUuid = null;
 
 function closeTreeContextMenu() {
