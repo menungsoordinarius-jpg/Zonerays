@@ -3,6 +3,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { Reflector } from 'three/addons/objects/Reflector.js';
 import { parseBbmodel } from './bbmodel-loader.js';
 
 // Disable WebView/browser context menu & unwanted selection across the app
@@ -101,6 +102,14 @@ const el = {
   shadowResButtons: Array.from(document.querySelectorAll('[data-shadow-res]')),
   shadowInfoRes: document.getElementById('shadow-info-res'),
   shadowInfoArea: document.getElementById('shadow-info-area'),
+  // Preview Mode & Floor Reflection UI
+  btnRefreshPreview: document.getElementById('btn-refresh-preview'),
+  previewBadge: document.getElementById('preview-badge'),
+  previewModeButtons: Array.from(document.querySelectorAll('[data-preview-mode]')),
+  previewFpsWarning: document.getElementById('preview-fps-warning'),
+  reflectionToggleBtn: document.getElementById('reflection-toggle-btn'),
+  reflectionStrength: document.getElementById('reflection-strength'),
+  reflectionStrengthVal: document.getElementById('reflection-strength-val'),
   // Render PNG Dialog
   actionRender: document.getElementById('action-render'),
   renderDialogOverlay: document.getElementById('render-dialog-overlay'),
@@ -186,6 +195,7 @@ transformControls.addEventListener('dragging-changed', (event) => {
   controls.enabled = !isDraggingTransform;
   if (isDraggingTransform) {
     downInfo = null;
+    invalidateManualPreview();
   } else {
     lastGizmoDragEndTime = performance.now();
   }
@@ -194,17 +204,25 @@ transformControls.addEventListener('mouseDown', () => {
   isDraggingTransform = true;
   controls.enabled = false;
   downInfo = null;
+  invalidateManualPreview();
 });
 transformControls.addEventListener('mouseUp', () => {
   isDraggingTransform = false;
   controls.enabled = true;
   lastGizmoDragEndTime = performance.now();
-  if (state.moveToolEnabled && state.selectedUuid && lightingState.shadows.enabled) {
+  if (state.moveToolEnabled && state.selectedUuid && lightingState.shadows.enabled && shouldUseFullQuality()) {
     refreshModelBoundsForShadows();
-  } else if (lightingState.shadows.enabled && getSelectedPointLight()?.light.castShadow) {
-    updatePointLightShadows();
+  } else if (lightingState.shadows.enabled && shouldUseFullQuality() && getSelectedPointLight()?.light.castShadow) {
+    updatePointLightShadows(true);
   }
 });
+
+controls.addEventListener('start', () => {
+  invalidateManualPreview();
+});
+el.canvas.addEventListener('wheel', () => {
+  invalidateManualPreview();
+}, { passive: true });
 
 // Offline PBR Environment for vivid metallic/roughness GLB textures
 const pmremGenerator = new THREE.PMREMGenerator(renderer);
@@ -254,10 +272,36 @@ const lightingState = {
     quality: 1024,  // Rendah 512 | Sedang 1024 | Tinggi 2048
     halfExtent: 4,
   },
+  reflection: {
+    enabled: false, // Default OFF ("default mati")
+    strength: 0.35, // 0..1
+  },
   pointLights: [], // [{ id, name, light, marker, halo, color, intensity, distance }]
   selectedPointLightId: null,
   nextPointLightIndex: 1,
 };
+
+const previewState = {
+  mode: 'manual',       // 'manual' (default) | 'realtime'
+  manualActive: false,  // true while holding a single full-quality preview frame
+  forceFullPass: false, // true during Render PNG
+  lowFpsStartTime: null,
+  lowFpsSuggested: false,
+};
+const previewCamPos = new THREE.Vector3();
+const previewCamTarget = new THREE.Vector3();
+let activeShadowSignature = '';
+
+function shouldUseFullQuality() {
+  return previewState.forceFullPass || previewState.mode === 'realtime' || previewState.manualActive;
+}
+
+function getReflectionTargetSize(widthPx, heightPx) {
+  return {
+    w: Math.max(64, Math.floor(widthPx * 0.5)),
+    h: Math.max(64, Math.floor(heightPx * 0.5)),
+  };
+}
 
 const hemiLight = new THREE.HemisphereLight(0xdce8ff, 0x323b4a, 0.95);
 scene.add(hemiLight);
@@ -290,6 +334,23 @@ let gridMinor = null;
 let axisLineX = null;
 let axisLineZ = null;
 let shadowFloor = null;
+let reflectionFloor = null;
+const refBufSize = new THREE.Vector2();
+
+function setReflectionTargetSize(widthPx, heightPx) {
+  if (!reflectionFloor) return;
+  const rt = reflectionFloor.getRenderTarget?.();
+  if (!rt) return;
+  const target = getReflectionTargetSize(widthPx, heightPx);
+  if (rt.width !== target.w || rt.height !== target.h) {
+    rt.setSize(target.w, target.h);
+  }
+}
+
+function resizeReflectionTargetToViewport() {
+  renderer.getDrawingBufferSize(refBufSize);
+  setReflectionTargetSize(refBufSize.x || 512, refBufSize.y || 512);
+}
 
 function rebuildGrid(size = 16) {
   while (gridGroup.children.length > 0) {
@@ -346,8 +407,82 @@ function rebuildGrid(size = 16) {
   shadowFloor.position.y = -0.002;
   shadowFloor.castShadow = false;
   shadowFloor.receiveShadow = true;
-  shadowFloor.visible = lightingState.shadows.enabled;
+  shadowFloor.visible = Boolean(lightingState.shadows.enabled && shouldUseFullQuality());
   scene.add(shadowFloor);
+
+  // Half-resolution planar reflection floor using Three.js Reflector addon
+  if (reflectionFloor) {
+    scene.remove(reflectionFloor);
+    reflectionFloor.geometry?.dispose?.();
+    reflectionFloor.dispose?.();
+  }
+  renderer.getDrawingBufferSize(refBufSize);
+  const target = getReflectionTargetSize(refBufSize.x || 512, refBufSize.y || 512);
+  const refGeo = new THREE.PlaneGeometry(gridSize, gridSize);
+  reflectionFloor = new Reflector(refGeo, {
+    color: 0xffffff,
+    textureWidth: target.w,
+    textureHeight: target.h,
+    clipBias: 0.003,
+    multisample: 0,
+  });
+  reflectionFloor.name = '__zonerays_reflection_floor__';
+  reflectionFloor.rotation.x = -Math.PI / 2;
+  reflectionFloor.position.y = -0.001;
+  reflectionFloor.castShadow = false;
+  reflectionFloor.receiveShadow = false;
+
+  const refMat = reflectionFloor.material;
+  refMat.uniforms.uOpacity = { value: lightingState.reflection.strength };
+  refMat.transparent = true;
+  refMat.depthWrite = false;
+  refMat.polygonOffset = true;
+  refMat.polygonOffsetFactor = 0.5;
+  refMat.polygonOffsetUnits = 0.5;
+  refMat.fragmentShader = /* glsl */ `
+    uniform vec3 color;
+    uniform sampler2D tDiffuse;
+    uniform float uOpacity;
+    varying vec4 vUv;
+
+    #include <logdepthbuf_pars_fragment>
+
+    void main() {
+      #include <logdepthbuf_fragment>
+      vec4 base = texture2DProj(tDiffuse, vUv);
+      gl_FragColor = vec4(base.rgb * color, base.a * uOpacity);
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
+    }
+  `;
+  refMat.needsUpdate = true;
+
+  const origOnBeforeRender = reflectionFloor.onBeforeRender;
+  reflectionFloor.onBeforeRender = function (r, s, c, geo, mat, grp) {
+    const prevGridVis = gridGroup.visible;
+    const prevFloorVis = shadowFloor ? shadowFloor.visible : false;
+    const prevTransformVis = transformHelper.visible;
+    const prevMarkerVis = lightingState.pointLights.map((item) => item.marker.visible);
+    gridGroup.visible = false;
+    if (shadowFloor) shadowFloor.visible = false;
+    transformHelper.visible = false;
+    for (let i = 0; i < lightingState.pointLights.length; i++) {
+      lightingState.pointLights[i].marker.visible = false;
+    }
+    try {
+      origOnBeforeRender.call(this, r, s, c, geo, mat, grp);
+    } finally {
+      gridGroup.visible = prevGridVis;
+      if (shadowFloor) shadowFloor.visible = prevFloorVis;
+      transformHelper.visible = prevTransformVis;
+      for (let i = 0; i < lightingState.pointLights.length; i++) {
+        lightingState.pointLights[i].marker.visible = prevMarkerVis[i];
+      }
+    }
+  };
+
+  reflectionFloor.visible = Boolean(lightingState.reflection.enabled && shouldUseFullQuality());
+  scene.add(reflectionFloor);
 }
 rebuildGrid(16);
 
@@ -685,8 +820,10 @@ function updateSunAndShadowBounds() {
   el.shadowInfoArea.textContent = `${frustumW.toFixed(1)}×${frustumH.toFixed(1)} m`;
 }
 
-function updatePointLightShadows() {
-  const shadowsOn = lightingState.shadows.enabled;
+function updatePointLightShadows(shadowsOverride) {
+  const shadowsOn = shadowsOverride !== undefined
+    ? Boolean(shadowsOverride)
+    : Boolean(shouldUseFullQuality() && lightingState.shadows.enabled);
   const radius = Math.max(state.modelRadius, 0.25);
   const maxDim = Math.max(state.modelMaxDim, 0.25);
   let castStateChanged = false;
@@ -767,13 +904,15 @@ function refreshSceneMaterialsForLighting() {
   });
 }
 
-function applyShadowSettings(notify = false) {
-  const enabled = lightingState.shadows.enabled;
+function syncRenderQualityForMode() {
+  const full = shouldUseFullQuality();
+  const shadowsActive = Boolean(full && lightingState.shadows.enabled);
+  const reflectionActive = Boolean(full && lightingState.reflection.enabled);
   const res = lightingState.shadows.quality;
 
-  renderer.shadowMap.enabled = enabled;
+  renderer.shadowMap.enabled = shadowsActive;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-  sunLight.castShadow = enabled;
+  sunLight.castShadow = shadowsActive;
 
   if (sunLight.shadow.mapSize.x !== res || sunLight.shadow.mapSize.y !== res) {
     sunLight.shadow.map?.dispose();
@@ -782,14 +921,143 @@ function applyShadowSettings(notify = false) {
   }
 
   if (shadowFloor) {
-    shadowFloor.visible = enabled;
+    shadowFloor.visible = shadowsActive;
   }
 
-  updateSunAndShadowBounds();
-  updatePointLightShadows();
-  refreshSceneMaterialsForLighting();
+  if (reflectionFloor) {
+    reflectionFloor.visible = reflectionActive;
+    if (reflectionFloor.material?.uniforms?.uOpacity) {
+      reflectionFloor.material.uniforms.uOpacity.value = lightingState.reflection.strength;
+    }
+  }
+
+  if (shadowsActive) {
+    updateSunAndShadowBounds();
+  }
+  updatePointLightShadows(shadowsActive);
+
+  const activePlShadows = lightingState.pointLights.reduce(
+    (acc, item) => acc + (item.light.castShadow ? 1 : 0),
+    0,
+  );
+  const sig = `${shadowsActive ? 1 : 0}:${activePlShadows}`;
+  if (sig !== activeShadowSignature) {
+    activeShadowSignature = sig;
+    refreshSceneMaterialsForLighting();
+  }
+
+  if (shadowsActive) {
+    renderer.shadowMap.needsUpdate = true;
+  }
+}
+
+function syncPreviewUi() {
+  el.previewModeButtons.forEach((btn) => {
+    btn.classList.toggle('is-active', btn.dataset.previewMode === previewState.mode);
+  });
+  const showBadge = previewState.mode === 'manual' && previewState.manualActive;
+  if (el.previewBadge) el.previewBadge.hidden = !showBadge;
+  if (el.btnRefreshPreview) {
+    el.btnRefreshPreview.classList.toggle('is-active', showBadge);
+  }
+  if (el.previewFpsWarning) {
+    el.previewFpsWarning.hidden = !(
+      previewState.mode === 'realtime' && previewState.lowFpsSuggested
+    );
+  }
+}
+
+function setPreviewMode(mode, notify = false) {
+  const next = mode === 'realtime' ? 'realtime' : 'manual';
+  previewState.mode = next;
+  previewState.manualActive = false;
+  previewState.lowFpsStartTime = null;
+  previewState.lowFpsSuggested = false;
+
+  syncRenderQualityForMode();
+  syncPreviewUi();
+
+  if (notify) {
+    showToast(
+      next === 'realtime'
+        ? 'Mode Real-time aktif'
+        : 'Mode Manual aktif (viewport ringan saat mengedit)',
+      'ok',
+    );
+  }
+}
+
+function invalidateManualPreview() {
+  if (previewState.mode !== 'manual' || !previewState.manualActive) return;
+  previewState.manualActive = false;
+  syncRenderQualityForMode();
+  syncPreviewUi();
+}
+
+function triggerManualPreview() {
+  if (previewState.mode === 'realtime') {
+    if (lightingState.shadows.enabled) {
+      updateSunAndShadowBounds();
+      updatePointLightShadows(true);
+      renderer.shadowMap.needsUpdate = true;
+    }
+    showToast('Mode Real-time sudah aktif', 'ok');
+    return;
+  }
+
+  state.cameraAnim = null;
+  const prevDamping = controls.enableDamping;
+  controls.enableDamping = false;
+  controls.update();
+  controls.enableDamping = prevDamping;
+
+  previewState.manualActive = true;
+  syncRenderQualityForMode();
+  resizeReflectionTargetToViewport();
+
+  for (const item of lightingState.pointLights) {
+    if (item.halo.visible) {
+      item.halo.quaternion.copy(camera.quaternion);
+    }
+  }
+
+  renderer.render(scene, camera);
+  renderSelectionOutline();
+  drawOrientationGizmo();
+
+  previewCamPos.copy(camera.position);
+  previewCamTarget.copy(controls.target);
+  syncPreviewUi();
+}
+
+function applyReflectionSettings(notify = false) {
+  const enabled = lightingState.reflection.enabled;
+  const pct = Math.round(lightingState.reflection.strength * 100);
+
+  if (el.reflectionToggleBtn) {
+    el.reflectionToggleBtn.textContent = enabled ? 'NYALA' : 'MATI';
+    el.reflectionToggleBtn.classList.toggle('is-on', enabled);
+    el.reflectionToggleBtn.setAttribute('aria-pressed', String(enabled));
+  }
+  if (el.reflectionStrength) {
+    el.reflectionStrength.value = String(lightingState.reflection.strength);
+  }
+  if (el.reflectionStrengthVal) {
+    el.reflectionStrengthVal.textContent = `${pct}%`;
+  }
+
+  syncRenderQualityForMode();
+  if (notify) {
+    showToast(enabled ? `Pantulan aktif (${pct}%)` : 'Pantulan dimatikan', 'ok');
+  }
+}
+
+function applyShadowSettings(notify = false) {
+  const enabled = lightingState.shadows.enabled;
+  const res = lightingState.shadows.quality;
+
+  syncRenderQualityForMode();
   renderPointLightUi();
-  renderer.shadowMap.needsUpdate = true;
 
   // Sync UI
   el.shadowToggleBtn.textContent = enabled ? 'NYALA' : 'MATI';
@@ -807,6 +1075,8 @@ function applyShadowSettings(notify = false) {
         `Bayangan aktif (${res}px). Maksimal ${MAX_SHADOW_POINT_LIGHTS} PointLight berbayang demi performa.`,
         'error',
       );
+    } else if (enabled && previewState.mode === 'manual') {
+      showToast(`Bayangan aktif (${res}px). Tekan refresh untuk pratinjau.`, 'ok');
     } else {
       showToast(enabled ? `Bayangan aktif (${res}px)` : 'Bayangan dimatikan', 'ok');
     }
@@ -958,7 +1228,7 @@ function refreshModelBoundsForShadows() {
   state.modelBox.copy(box);
   updateSunAndShadowBounds();
   updatePointLightShadows();
-  if (lightingState.shadows.enabled) {
+  if (lightingState.shadows.enabled && shouldUseFullQuality()) {
     renderer.shadowMap.needsUpdate = true;
   }
 }
@@ -966,15 +1236,16 @@ function refreshModelBoundsForShadows() {
 transformControls.addEventListener('objectChange', () => {
   const target = transformControls.object;
   if (!target) return;
+  invalidateManualPreview();
 
   const selLight = getSelectedPointLight();
   if (selLight && target === selLight.light) {
     updateSelectedPointLightPosUi();
-    if (lightingState.shadows.enabled && selLight.light.castShadow) {
+    if (lightingState.shadows.enabled && shouldUseFullQuality() && selLight.light.castShadow) {
       const now = performance.now();
       if (now - lastShadowBoundsUpdate >= 80) {
         lastShadowBoundsUpdate = now;
-        updatePointLightShadows();
+        updatePointLightShadows(true);
       } else {
         renderer.shadowMap.needsUpdate = true;
       }
@@ -986,7 +1257,7 @@ transformControls.addEventListener('objectChange', () => {
   if (selObj && target === selObj) {
     selObj.updateMatrixWorld(true);
     updateSelectedObjectInspectorPos(selObj);
-    if (lightingState.shadows.enabled) {
+    if (lightingState.shadows.enabled && shouldUseFullQuality()) {
       const now = performance.now();
       if (now - lastShadowBoundsUpdate >= 100) {
         lastShadowBoundsUpdate = now;
@@ -1170,6 +1441,7 @@ function addPointLight() {
 }
 
 function selectPointLight(id) {
+  invalidateManualPreview();
   lightingState.selectedPointLightId = id;
   renderPointLightUi();
 }
@@ -1211,13 +1483,16 @@ function setRightTab(tabName) {
   syncTransformAttachment();
 }
 
-// Initialize default preset (Siang) and shadows (MATI)
+// Initialize default preset (Siang), shadows (MATI), reflection (MATI), and preview mode (Manual)
 applyPreset('siang', false);
 applyShadowSettings(false);
+applyReflectionSettings(false);
+setPreviewMode('manual', false);
 renderPointLightUi();
 
 // ---------- Resize Handling ----------
 function handleResize() {
+  invalidateManualPreview();
   const rect = el.viewportWrap.getBoundingClientRect();
   const w = Math.max(1, Math.floor(rect.width));
   const h = Math.max(1, Math.floor(rect.height));
@@ -1225,6 +1500,7 @@ function handleResize() {
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
   ensureOutlineTarget();
+  resizeReflectionTargetToViewport();
 }
 const resizeObserver = new ResizeObserver(handleResize);
 resizeObserver.observe(el.viewportWrap);
@@ -1398,6 +1674,7 @@ function updateSelectionBox(targetObj) {
 
 // ---------- Camera Framing & Animation ----------
 function frameObject(obj, animate = false) {
+  invalidateManualPreview();
   const box = new THREE.Box3().setFromObject(obj);
   if (box.isEmpty()) return;
 
@@ -1465,6 +1742,7 @@ function startCameraAnim(toPos, toTarget, durationMs = 360) {
 }
 
 function resetCamera() {
+  invalidateManualPreview();
   startCameraAnim(state.homeCameraPos, state.homeTarget, 340);
   showToast('Kamera direset', 'ok');
 }
@@ -2033,6 +2311,7 @@ function renderInspector(obj) {
 
 // ---------- Object Selection ----------
 function selectObject(uuid) {
+  invalidateManualPreview();
   state.selectedUuid = uuid;
   const obj = uuid ? state.nodeMap.get(uuid) || null : null;
 
@@ -2245,6 +2524,7 @@ el.fileInput.addEventListener('change', (e) => {
 });
 
 el.toggleGrid.addEventListener('click', () => {
+  invalidateManualPreview();
   state.gridVisible = !state.gridVisible;
   gridGroup.visible = state.gridVisible;
   el.toggleGrid.classList.toggle('is-active', state.gridVisible);
@@ -2252,6 +2532,7 @@ el.toggleGrid.addEventListener('click', () => {
 });
 
 el.toggleTextures.addEventListener('click', () => {
+  invalidateManualPreview();
   state.texturesEnabled = !state.texturesEnabled;
   el.toggleTextures.classList.toggle('is-active', state.texturesEnabled);
   el.toggleTextures.setAttribute('aria-pressed', String(state.texturesEnabled));
@@ -2260,13 +2541,19 @@ el.toggleTextures.addEventListener('click', () => {
 });
 
 el.toggleWireframe.addEventListener('click', () => {
+  invalidateManualPreview();
   state.wireframeEnabled = !state.wireframeEnabled;
   el.toggleWireframe.classList.toggle('is-active', state.wireframeEnabled);
   el.toggleWireframe.setAttribute('aria-pressed', String(state.wireframeEnabled));
   applyMaterialFlags();
 });
 
+el.btnRefreshPreview?.addEventListener('click', () => {
+  triggerManualPreview();
+});
+
 el.cycleLighting.addEventListener('click', () => {
+  invalidateManualPreview();
   const currentIdx = PRESET_ORDER.indexOf(lightingState.preset);
   const nextKey = PRESET_ORDER[(currentIdx + 1) % PRESET_ORDER.length];
   applyPreset(nextKey, true);
@@ -2294,6 +2581,7 @@ document.querySelectorAll('.panel-right .side-btn').forEach((btn) => {
 });
 
 el.toolMove?.addEventListener('click', () => {
+  invalidateManualPreview();
   state.moveToolEnabled = !state.moveToolEnabled;
   el.toolMove.classList.toggle('is-active', state.moveToolEnabled);
   el.toolMove.setAttribute('aria-pressed', String(state.moveToolEnabled));
@@ -2303,12 +2591,14 @@ el.toolMove?.addEventListener('click', () => {
 // Lighting Controls Wiring
 el.presetButtons.forEach((btn) => {
   btn.addEventListener('click', () => {
+    invalidateManualPreview();
     const key = btn.dataset.preset;
     if (key) applyPreset(key, true);
   });
 });
 
 el.exposureSlider.addEventListener('input', (e) => {
+  invalidateManualPreview();
   const val = parseFloat(e.target.value);
   lightingState.exposure = val;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -2317,6 +2607,7 @@ el.exposureSlider.addEventListener('input', (e) => {
 });
 
 el.sunAzimuth.addEventListener('input', (e) => {
+  invalidateManualPreview();
   const val = parseFloat(e.target.value);
   lightingState.sun.azimuth = val;
   el.sunAzimuthVal.textContent = `${Math.round(val)}°`;
@@ -2324,6 +2615,7 @@ el.sunAzimuth.addEventListener('input', (e) => {
 });
 
 el.sunElevation.addEventListener('input', (e) => {
+  invalidateManualPreview();
   const val = parseFloat(e.target.value);
   lightingState.sun.elevation = val;
   el.sunElevationVal.textContent = `${Math.round(val)}°`;
@@ -2331,6 +2623,7 @@ el.sunElevation.addEventListener('input', (e) => {
 });
 
 el.sunColor.addEventListener('input', (e) => {
+  invalidateManualPreview();
   const hex = e.target.value;
   lightingState.sun.color = hex;
   el.sunColorHex.textContent = hex.toUpperCase();
@@ -2338,6 +2631,7 @@ el.sunColor.addEventListener('input', (e) => {
 });
 
 el.sunIntensity.addEventListener('input', (e) => {
+  invalidateManualPreview();
   const val = parseFloat(e.target.value);
   lightingState.sun.intensity = val;
   el.sunIntensityVal.textContent = val.toFixed(2);
@@ -2345,6 +2639,7 @@ el.sunIntensity.addEventListener('input', (e) => {
 });
 
 el.hemiSkyColor.addEventListener('input', (e) => {
+  invalidateManualPreview();
   const hex = e.target.value;
   lightingState.hemi.skyColor = hex;
   el.hemiSkyHex.textContent = hex.toUpperCase();
@@ -2352,6 +2647,7 @@ el.hemiSkyColor.addEventListener('input', (e) => {
 });
 
 el.hemiGroundColor.addEventListener('input', (e) => {
+  invalidateManualPreview();
   const hex = e.target.value;
   lightingState.hemi.groundColor = hex;
   el.hemiGroundHex.textContent = hex.toUpperCase();
@@ -2359,6 +2655,7 @@ el.hemiGroundColor.addEventListener('input', (e) => {
 });
 
 el.hemiIntensity.addEventListener('input', (e) => {
+  invalidateManualPreview();
   const val = parseFloat(e.target.value);
   lightingState.hemi.intensity = val;
   el.hemiIntensityVal.textContent = val.toFixed(2);
@@ -2366,10 +2663,17 @@ el.hemiIntensity.addEventListener('input', (e) => {
 });
 
 // PointLight UI Wiring
-el.plAddBtn.addEventListener('click', addPointLight);
-el.plDeleteBtn.addEventListener('click', deleteSelectedPointLight);
+el.plAddBtn.addEventListener('click', () => {
+  invalidateManualPreview();
+  addPointLight();
+});
+el.plDeleteBtn.addEventListener('click', () => {
+  invalidateManualPreview();
+  deleteSelectedPointLight();
+});
 
 el.plColor.addEventListener('input', (e) => {
+  invalidateManualPreview();
   const sel = getSelectedPointLight();
   if (!sel) return;
   const hex = e.target.value;
@@ -2381,6 +2685,7 @@ el.plColor.addEventListener('input', (e) => {
 });
 
 el.plIntensity.addEventListener('input', (e) => {
+  invalidateManualPreview();
   const sel = getSelectedPointLight();
   if (!sel) return;
   const val = parseFloat(e.target.value);
@@ -2393,6 +2698,7 @@ el.plIntensity.addEventListener('input', (e) => {
 });
 
 el.plDistance.addEventListener('input', (e) => {
+  invalidateManualPreview();
   const sel = getSelectedPointLight();
   if (!sel) return;
   const val = parseFloat(e.target.value);
@@ -2401,19 +2707,42 @@ el.plDistance.addEventListener('input', (e) => {
   el.plDistanceVal.textContent = val === 0 ? '∞' : `${val.toFixed(1)} m`;
   const activeMeta = el.plList.querySelector('.pl-item.is-selected .pl-item-meta');
   if (activeMeta) activeMeta.textContent = `${sel.intensity.toFixed(1)} | ${val === 0 ? '∞' : `${val.toFixed(0)}m`}`;
-  if (lightingState.shadows.enabled && sel.light.castShadow) {
-    updatePointLightShadows();
+  if (lightingState.shadows.enabled && shouldUseFullQuality() && sel.light.castShadow) {
+    updatePointLightShadows(true);
   }
+});
+
+// Preview Mode & Reflection Controls Wiring
+el.previewModeButtons.forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const mode = btn.dataset.previewMode;
+    if (mode) setPreviewMode(mode, true);
+  });
+});
+
+el.reflectionToggleBtn?.addEventListener('click', () => {
+  invalidateManualPreview();
+  lightingState.reflection.enabled = !lightingState.reflection.enabled;
+  applyReflectionSettings(true);
+});
+
+el.reflectionStrength?.addEventListener('input', (e) => {
+  invalidateManualPreview();
+  const val = parseFloat(e.target.value);
+  lightingState.reflection.strength = Number.isFinite(val) ? val : 0.35;
+  applyReflectionSettings(false);
 });
 
 // Shadow Controls Wiring
 el.shadowToggleBtn.addEventListener('click', () => {
+  invalidateManualPreview();
   lightingState.shadows.enabled = !lightingState.shadows.enabled;
   applyShadowSettings(true);
 });
 
 el.shadowResButtons.forEach((btn) => {
   btn.addEventListener('click', () => {
+    invalidateManualPreview();
     const res = Number(btn.dataset.shadowRes);
     if (!res) return;
     lightingState.shadows.quality = res;
@@ -2509,6 +2838,11 @@ function renderSceneToPng(width, height, bgMode) {
 
   let dataUrl = '';
   try {
+    // Selalu pakai kualitas lengkap saat Render PNG (bayangan, point light, pantulan)
+    previewState.forceFullPass = true;
+    syncRenderQualityForMode();
+    setReflectionTargetSize(width, height);
+
     // Sembunyikan grid, sumbu (di dalam gridGroup), TransformControls, dan penanda lampu
     gridGroup.visible = false;
     transformHelper.visible = false;
@@ -2541,6 +2875,7 @@ function renderSceneToPng(width, height, bgMode) {
     showToast('Gagal merender gambar PNG', 'error');
     return;
   } finally {
+    previewState.forceFullPass = false;
     gridGroup.visible = prevGridVisible;
     transformHelper.visible = prevTransformVisible;
     for (let i = 0; i < lightingState.pointLights.length; i++) {
@@ -2556,6 +2891,8 @@ function renderSceneToPng(width, height, bgMode) {
     camera.aspect = prevAspect;
     camera.updateProjectionMatrix();
     ensureOutlineTarget();
+    resizeReflectionTargetToViewport();
+    syncRenderQualityForMode();
 
     renderer.render(scene, camera);
     renderSelectionOutline();
@@ -3010,6 +3347,25 @@ let fpsLastTime = performance.now();
 function animate(now) {
   requestAnimationFrame(animate);
 
+  // Hold the refreshed single frame in Manual mode until camera/object/settings change
+  if (previewState.mode === 'manual' && previewState.manualActive) {
+    if (state.cameraAnim) {
+      invalidateManualPreview();
+    } else {
+      controls.update();
+      const camMoved =
+        camera.position.distanceToSquared(previewCamPos) > 1e-6 ||
+        controls.target.distanceToSquared(previewCamTarget) > 1e-6;
+      if (camMoved) {
+        invalidateManualPreview();
+      } else {
+        frameCount = 0;
+        fpsLastTime = now;
+        return;
+      }
+    }
+  }
+
   if (state.cameraAnim) {
     const tRaw = (now - state.cameraAnim.startTime) / state.cameraAnim.duration;
     const t = Math.min(1, Math.max(0, tRaw));
@@ -3039,6 +3395,20 @@ function animate(now) {
     el.statusFps.className = fps >= 45 ? 'status-fps' : fps >= 24 ? 'status-fps is-mid' : 'status-fps is-low';
     frameCount = 0;
     fpsLastTime = now;
+
+    if (previewState.mode === 'realtime') {
+      if (fps < 24) {
+        if (previewState.lowFpsStartTime === null) {
+          previewState.lowFpsStartTime = now;
+        } else if (now - previewState.lowFpsStartTime >= 3000 && !previewState.lowFpsSuggested) {
+          previewState.lowFpsSuggested = true;
+          syncPreviewUi();
+          showToast('FPS di bawah 24. Disarankan beralih ke mode Manual.', 'error');
+        }
+      } else {
+        previewState.lowFpsStartTime = null;
+      }
+    }
   }
 }
 
