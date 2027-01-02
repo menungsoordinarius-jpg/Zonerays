@@ -12,7 +12,7 @@
 </head>
 
 <body>
-  <input type="file" id="glb-file-input" accept=".glb,.gltf,.bbmodel" hidden>
+  <input type="file" id="glb-file-input" accept=".glb,.gltf,.bbmodel" multiple hidden>
   <div id="app">
   <div class="navbar">
     <div class="dropdown system-menu-group" id="system-menu-group">
@@ -319,6 +319,17 @@
       <div id="object-details-body" class="details-dialog-body"></div>
       <div class="render-dialog-actions">
         <button type="button" id="object-details-close-btn" class="render-btn">Tutup</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="delete-confirm-overlay" class="details-dialog-overlay" hidden>
+    <div class="render-dialog" role="dialog" aria-modal="true" aria-labelledby="delete-confirm-title">
+      <div class="render-dialog-title" id="delete-confirm-title">Hapus Model</div>
+      <div id="delete-confirm-msg" class="delete-confirm-msg">Hapus model ini dari adegan?</div>
+      <div class="render-dialog-actions">
+        <button type="button" id="delete-cancel-btn" class="render-btn">Batal</button>
+        <button type="button" id="delete-confirm-btn" class="render-btn is-danger">Hapus</button>
       </div>
     </div>
   </div>

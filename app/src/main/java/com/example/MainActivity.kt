@@ -635,10 +635,16 @@ class MainActivity : ComponentActivity() {
               this@MainActivity.filePathCallback?.onReceiveValue(null)
               this@MainActivity.filePathCallback = filePathCallback
 
+              val allowMultiple =
+                fileChooserParams?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
+
               val openIntent =
                 Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                   addCategory(Intent.CATEGORY_OPENABLE)
                   type = "*/*"
+                  if (allowMultiple) {
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                  }
                   putExtra(
                     Intent.EXTRA_MIME_TYPES,
                     arrayOf(
@@ -662,6 +668,9 @@ class MainActivity : ComponentActivity() {
                     Intent(Intent.ACTION_GET_CONTENT).apply {
                       addCategory(Intent.CATEGORY_OPENABLE)
                       type = "*/*"
+                      if (allowMultiple) {
+                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                      }
                     }
                   filePickerLauncher.launch(fallbackIntent)
                   true

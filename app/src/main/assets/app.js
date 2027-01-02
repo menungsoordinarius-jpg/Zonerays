@@ -45,7 +45,9 @@ const el = {
   toggleGrid: document.getElementById('toggle-grid'),
   toggleTextures: document.getElementById('toggle-textures'),
   toggleWireframe: document.getElementById('toggle-wireframe'),
+  toolRotate: document.getElementById('tool-rotate'),
   toolMove: document.getElementById('tool-move'),
+  toolScale: document.getElementById('tool-scale'),
   cycleLighting: document.getElementById('cycle-lighting'),
   lightingLabel: document.getElementById('lighting-label'),
   toggleLeftPanel: document.getElementById('toggle-left-panel'),
@@ -66,6 +68,10 @@ const el = {
   objectDetailsTypeBadge: document.getElementById('object-details-type-badge'),
   objectDetailsBody: document.getElementById('object-details-body'),
   objectDetailsCloseBtn: document.getElementById('object-details-close-btn'),
+  deleteConfirmOverlay: document.getElementById('delete-confirm-overlay'),
+  deleteConfirmMsg: document.getElementById('delete-confirm-msg'),
+  deleteCancelBtn: document.getElementById('delete-cancel-btn'),
+  deleteConfirmBtn: document.getElementById('delete-confirm-btn'),
   statusDot: document.getElementById('status-dot'),
   statusFilename: document.getElementById('status-filename'),
   statusMetaSep: document.getElementById('status-meta-sep'),
@@ -155,10 +161,28 @@ let activeTreeMenuBtn = null;
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x3d3d3d);
 
-const camera = new THREE.PerspectiveCamera(45, 1, 0.05, 5000);
+const camera = new THREE.PerspectiveCamera(45, 1, 0.08, 220);
 const DEFAULT_CAM_POS = new THREE.Vector3(6, 4.4, 6.8);
 const DEFAULT_TARGET = new THREE.Vector3(0, 0.5, 0);
 camera.position.copy(DEFAULT_CAM_POS);
+
+function updateCameraClipPlanes(maxDim = 3, distance = 10, gridSize = 16) {
+  const safeMaxDim = Math.max(0.1, Number(maxDim) || 3);
+  const safeDist = Math.max(safeMaxDim * 1.2, Number(distance) || 10);
+  const safeGrid = Math.max(4, Number(gridSize) || 16);
+  const near = THREE.MathUtils.clamp(
+    Math.min(safeMaxDim * 0.025, safeDist * 0.015),
+    0.005,
+    4.0,
+  );
+  const rawFar = Math.max(safeDist * 16, safeGrid * 6, 80);
+  const far = Math.max(near * 250, Math.min(near * 4000, rawFar));
+  camera.near = near;
+  camera.far = far;
+  camera.updateProjectionMatrix();
+  controls.minDistance = Math.max(near * 1.5, safeMaxDim * 0.08);
+  controls.maxDistance = Math.max(safeDist * 6, far * 0.45);
+}
 
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
@@ -216,10 +240,14 @@ transformControls.addEventListener('mouseUp', () => {
   isDraggingTransform = false;
   controls.enabled = true;
   lastGizmoDragEndTime = performance.now();
-  if (state.moveToolEnabled && state.selectedUuid && lightingState.shadows.enabled && shouldUseFullQuality()) {
+  if (state.activeTool && state.selectedUuid && lightingState.shadows.enabled && shouldUseFullQuality()) {
     refreshModelBoundsForShadows();
   } else if (lightingState.shadows.enabled && shouldUseFullQuality() && getSelectedPointLight()?.light.castShadow) {
     updatePointLightShadows(true);
+  }
+  if (state.models.length > 0) {
+    const camDist = camera.position.distanceTo(state.modelCenter);
+    updateCameraClipPlanes(state.modelMaxDim, Math.max(camDist, state.modelRadius * 2.5), state.gridSize);
   }
 });
 
@@ -330,10 +358,17 @@ scene.add(pointLightsGroup);
 const plMarkerGeo = new THREE.SphereGeometry(0.14, 16, 12);
 const plHaloGeo = new THREE.RingGeometry(0.19, 0.24, 28);
 
+// Permanent container holding all imported models in the scene
+const modelsGroup = new THREE.Group();
+modelsGroup.name = '__zonerays_models__';
+scene.add(modelsGroup);
+
 // Grid & Origin Axis Helpers + Shadow-Receiving Floor
 const gridGroup = new THREE.Group();
 gridGroup.name = '__zonerays_grid__';
 scene.add(gridGroup);
+
+let currentGridSize = 16;
 
 let gridMajor = null;
 let gridMinor = null;
@@ -358,7 +393,25 @@ function resizeReflectionTargetToViewport() {
   setReflectionTargetSize(refBufSize.x || 512, refBufSize.y || 512);
 }
 
-function rebuildGrid(size = 16) {
+function styleGridMaterial(obj, opts) {
+  const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+  for (const m of mats) {
+    if (!m) continue;
+    m.transparent = true;
+    m.opacity = opts.opacity ?? 1.0;
+    m.depthTest = true;
+    m.depthWrite = false;
+    if (opts.polygonOffsetFactor !== undefined) {
+      m.polygonOffset = true;
+      m.polygonOffsetFactor = opts.polygonOffsetFactor;
+      m.polygonOffsetUnits = opts.polygonOffsetUnits ?? opts.polygonOffsetFactor;
+    }
+    m.needsUpdate = true;
+  }
+  obj.renderOrder = opts.renderOrder;
+}
+
+function rebuildGrid(size = 16, modelMaxDimRef = 2) {
   while (gridGroup.children.length > 0) {
     const child = gridGroup.children.pop();
     child.geometry?.dispose?.();
@@ -369,30 +422,40 @@ function rebuildGrid(size = 16) {
   const clamped = Math.max(2, size);
   const step = Math.max(1, Math.ceil(clamped / 50));
   const gridSize = Math.ceil((clamped * 4) / (step * 20)) * step * 20;
+  currentGridSize = gridSize;
+
+  // Scene-scaled vertical separation so shadow floor, reflector, and grid never share depth
+  const refDim = Math.max(0.5, Number(modelMaxDimRef) || 2, clamped * 0.15);
+  const floorGap = THREE.MathUtils.clamp(refDim * 0.0015, 0.003, 0.06);
 
   gridMinor = new THREE.GridHelper(gridSize, gridSize / step, 0x4a4a4a, 0x4a4a4a);
+  gridMinor.position.y = floorGap * 0.25;
+  styleGridMaterial(gridMinor, { opacity: 0.9, renderOrder: 10, polygonOffsetFactor: -1, polygonOffsetUnits: -1 });
   gridGroup.add(gridMinor);
 
   gridMajor = new THREE.GridHelper(gridSize, gridSize / (step * 10), 0x585858, 0x585858);
-  gridMajor.position.y = 0.0005;
+  gridMajor.position.y = floorGap * 0.5;
+  styleGridMaterial(gridMajor, { opacity: 0.95, renderOrder: 11, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
   gridGroup.add(gridMajor);
 
   const half = gridSize / 2;
   const xGeo = new THREE.BufferGeometry().setFromPoints([
-    new THREE.Vector3(-half, 0.001, 0),
-    new THREE.Vector3(half, 0.001, 0),
+    new THREE.Vector3(-half, floorGap * 0.75, 0),
+    new THREE.Vector3(half, floorGap * 0.75, 0),
   ]);
   axisLineX = new THREE.Line(xGeo, new THREE.LineBasicMaterial({ color: 0x9c3d4a }));
+  styleGridMaterial(axisLineX, { opacity: 1.0, renderOrder: 12 });
   gridGroup.add(axisLineX);
 
   const zGeo = new THREE.BufferGeometry().setFromPoints([
-    new THREE.Vector3(0, 0.001, -half),
-    new THREE.Vector3(0, 0.001, half),
+    new THREE.Vector3(0, floorGap * 0.75, -half),
+    new THREE.Vector3(0, floorGap * 0.75, half),
   ]);
   axisLineZ = new THREE.Line(zGeo, new THREE.LineBasicMaterial({ color: 0x638a2c }));
+  styleGridMaterial(axisLineZ, { opacity: 1.0, renderOrder: 12 });
   gridGroup.add(axisLineZ);
 
-  // Shadow-receiving dark gray floor stays independent of grid toggle so shadows & point lights remain visible
+  // Shadow-receiving dark gray floor sits strictly below the reflection plane & grid
   if (shadowFloor) {
     scene.remove(shadowFloor);
     shadowFloor.geometry?.dispose?.();
@@ -403,14 +466,17 @@ function rebuildGrid(size = 16) {
     color: 0x333333,
     roughness: 0.92,
     metalness: 0.0,
+    depthTest: true,
+    depthWrite: true,
     polygonOffset: true,
-    polygonOffsetFactor: 1,
-    polygonOffsetUnits: 1,
+    polygonOffsetFactor: 4,
+    polygonOffsetUnits: 4,
   });
   shadowFloor = new THREE.Mesh(floorGeo, floorMat);
   shadowFloor.name = '__zonerays_shadow_floor__';
   shadowFloor.rotation.x = -Math.PI / 2;
-  shadowFloor.position.y = -0.002;
+  shadowFloor.position.y = -floorGap * 2;
+  shadowFloor.renderOrder = -20;
   shadowFloor.castShadow = false;
   shadowFloor.receiveShadow = true;
   shadowFloor.visible = Boolean(lightingState.shadows.enabled && shouldUseFullQuality());
@@ -434,17 +500,19 @@ function rebuildGrid(size = 16) {
   });
   reflectionFloor.name = '__zonerays_reflection_floor__';
   reflectionFloor.rotation.x = -Math.PI / 2;
-  reflectionFloor.position.y = -0.001;
+  reflectionFloor.position.y = -floorGap;
+  reflectionFloor.renderOrder = -10;
   reflectionFloor.castShadow = false;
   reflectionFloor.receiveShadow = false;
 
   const refMat = reflectionFloor.material;
   refMat.uniforms.uOpacity = { value: lightingState.reflection.strength };
   refMat.transparent = true;
+  refMat.depthTest = true;
   refMat.depthWrite = false;
   refMat.polygonOffset = true;
-  refMat.polygonOffsetFactor = 0.5;
-  refMat.polygonOffsetUnits = 0.5;
+  refMat.polygonOffsetFactor = 2;
+  refMat.polygonOffsetUnits = 2;
   refMat.fragmentShader = /* glsl */ `
     uniform vec3 color;
     uniform sampler2D tDiffuse;
@@ -490,7 +558,8 @@ function rebuildGrid(size = 16) {
   reflectionFloor.visible = Boolean(lightingState.reflection.enabled && shouldUseFullQuality());
   scene.add(reflectionFloor);
 }
-rebuildGrid(16);
+rebuildGrid(16, 3);
+updateCameraClipPlanes(3, DEFAULT_CAM_POS.distanceTo(DEFAULT_TARGET), currentGridSize);
 
 // Selection Silhouette Outline (2px screen-space orange outline)
 const OUTLINE_LAYER = 31;
@@ -655,7 +724,10 @@ const clayMaterial = new THREE.MeshStandardMaterial({
 // ---------- App State ----------
 const state = {
   currentFileName: '',
-  modelRoot: null,
+  modelRoot: null, // points to modelsGroup when at least 1 model is loaded
+  models: [],      // [{ id, name, fileName, wrapper, root, stats, textureUuids }]
+  nextModelIndex: 1,
+  gridSize: 16,
   modelStats: { objects: 0, meshes: 0, triangles: 0, textures: 0 },
   modelCenter: new THREE.Vector3(0, 0.5, 0),
   modelRadius: 2.0,
@@ -669,7 +741,7 @@ const state = {
   texturesEnabled: true,
   wireframeEnabled: false,
   gridVisible: true,
-  moveToolEnabled: false,
+  activeTool: null, // null | 'move' | 'rotate' | 'scale'
   homeCameraPos: DEFAULT_CAM_POS.clone(),
   homeTarget: DEFAULT_TARGET.clone(),
   searchQuery: '',
@@ -1166,11 +1238,39 @@ function getSelectedSceneObject() {
   return state.selectedUuid ? state.nodeMap.get(state.selectedUuid) || null : null;
 }
 
+const TOOL_MODE_MAP = {
+  move: 'translate',
+  rotate: 'rotate',
+  scale: 'scale',
+};
+
+function syncToolButtons() {
+  const buttons = [
+    ['move', el.toolMove],
+    ['rotate', el.toolRotate],
+    ['scale', el.toolScale],
+  ];
+  for (const [tool, btn] of buttons) {
+    if (!btn) continue;
+    const active = state.activeTool === tool;
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-pressed', String(active));
+  }
+}
+
+function setActiveTool(tool) {
+  const next = state.activeTool === tool ? null : tool;
+  state.activeTool = next;
+  syncToolButtons();
+  invalidateManualPreview();
+  syncTransformAttachment();
+}
+
 function syncTransformAttachment() {
   const selLight = getSelectedPointLight();
   const attachLight = Boolean(selLight && isPointLightTabActive());
   const selObj = getSelectedSceneObject();
-  const attachObject = Boolean(!attachLight && state.moveToolEnabled && selObj);
+  const attachObject = Boolean(!attachLight && state.activeTool && selObj);
 
   for (const item of lightingState.pointLights) {
     const isSel = selLight && item.id === selLight.id;
@@ -1182,10 +1282,13 @@ function syncTransformAttachment() {
 
   if (attachLight) {
     transformControls.setMode('translate');
+    transformControls.setSpace('world');
     transformControls.attach(selLight.light);
     transformHelper.visible = true;
   } else if (attachObject) {
-    transformControls.setMode('translate');
+    const mode = TOOL_MODE_MAP[state.activeTool] || 'translate';
+    transformControls.setMode(mode);
+    transformControls.setSpace(mode === 'translate' ? 'world' : 'local');
     transformControls.attach(selObj);
     transformHelper.visible = true;
   } else {
@@ -1208,21 +1311,42 @@ function updateSelectedPointLightPosUi() {
   el.plPosZ.textContent = sel.light.position.z.toFixed(2);
 }
 
-let inspectorPosRefs = null;
+let inspectorTransformRefs = null;
 const tmpWorldPos = new THREE.Vector3();
+const tmpSizeBox = new THREE.Box3();
+const tmpSizeVec = new THREE.Vector3();
 let lastShadowBoundsUpdate = 0;
 
-function updateSelectedObjectInspectorPos(obj) {
-  if (!obj || !inspectorPosRefs) return;
+function updateSelectedObjectInspectorTransform(obj) {
+  if (!obj || !inspectorTransformRefs) return;
   obj.updateWorldMatrix(true, false);
   obj.getWorldPosition(tmpWorldPos);
-  inspectorPosRefs.x.textContent = fmtNum(tmpWorldPos.x, 3);
-  inspectorPosRefs.y.textContent = fmtNum(tmpWorldPos.y, 3);
-  inspectorPosRefs.z.textContent = fmtNum(tmpWorldPos.z, 3);
+  if (inspectorTransformRefs.pos) {
+    inspectorTransformRefs.pos.x.textContent = fmtNum(tmpWorldPos.x, 3);
+    inspectorTransformRefs.pos.y.textContent = fmtNum(tmpWorldPos.y, 3);
+    inspectorTransformRefs.pos.z.textContent = fmtNum(tmpWorldPos.z, 3);
+  }
+  if (inspectorTransformRefs.rot) {
+    inspectorTransformRefs.rot.x.textContent = fmtNum(THREE.MathUtils.radToDeg(obj.rotation.x), 1);
+    inspectorTransformRefs.rot.y.textContent = fmtNum(THREE.MathUtils.radToDeg(obj.rotation.y), 1);
+    inspectorTransformRefs.rot.z.textContent = fmtNum(THREE.MathUtils.radToDeg(obj.rotation.z), 1);
+  }
+  if (inspectorTransformRefs.scale) {
+    inspectorTransformRefs.scale.x.textContent = fmtNum(obj.scale.x, 2);
+    inspectorTransformRefs.scale.y.textContent = fmtNum(obj.scale.y, 2);
+    inspectorTransformRefs.scale.z.textContent = fmtNum(obj.scale.z, 2);
+  }
+  if (inspectorTransformRefs.size) {
+    tmpSizeBox.setFromObject(obj);
+    if (!tmpSizeBox.isEmpty()) {
+      tmpSizeBox.getSize(tmpSizeVec);
+      inspectorTransformRefs.size.textContent = `${fmtNum(tmpSizeVec.x, 2)} × ${fmtNum(tmpSizeVec.y, 2)} × ${fmtNum(tmpSizeVec.z, 2)}`;
+    }
+  }
 }
 
 function refreshModelBoundsForShadows() {
-  if (!state.modelRoot) return;
+  if (!state.modelRoot || state.models.length === 0) return;
   state.modelRoot.updateMatrixWorld(true);
   const box = new THREE.Box3().setFromObject(state.modelRoot);
   if (box.isEmpty()) return;
@@ -1262,7 +1386,7 @@ transformControls.addEventListener('objectChange', () => {
   const selObj = getSelectedSceneObject();
   if (selObj && target === selObj) {
     selObj.updateMatrixWorld(true);
-    updateSelectedObjectInspectorPos(selObj);
+    updateSelectedObjectInspectorTransform(selObj);
     if (lightingState.shadows.enabled && shouldUseFullQuality()) {
       const now = performance.now();
       if (now - lastShadowBoundsUpdate >= 100) {
@@ -1708,22 +1832,17 @@ function frameObject(obj, animate = false) {
   const dir = new THREE.Vector3(0.85, 0.58, 1.0).normalize();
   const targetPos = center.clone().addScaledVector(dir, distance);
 
-  // Adaptive clipping & controls range
-  camera.near = Math.max(0.001, maxDim / 500);
-  camera.far = Math.max(500, distance * 25);
-  camera.updateProjectionMatrix();
-
-  controls.minDistance = Math.max(0.05, maxDim * 0.08);
-  controls.maxDistance = Math.max(50, distance * 10);
-
   state.homeCameraPos.copy(targetPos);
   state.homeTarget.copy(center);
 
-  // Scale grid & shadow receiving floor gracefully around the model footprint
+  // Scale grid, shadow floor, reflector & adaptive camera clipping to the scene bounds
   const footprint = Math.max(size.x, size.z, maxDim * 0.8);
   const gridSize = Math.max(4, Math.ceil((footprint * 2.6) / 2) * 2);
-  rebuildGrid(gridSize);
+  state.gridSize = gridSize;
+  rebuildGrid(gridSize, maxDim);
   gridGroup.visible = state.gridVisible;
+
+  updateCameraClipPlanes(maxDim, distance, state.gridSize);
 
   // Refit directional sun & point light shadow maps to the loaded model
   updateSunAndShadowBounds();
@@ -1768,149 +1887,307 @@ function setLoading(active, text = 'Memuat model...') {
   }
 }
 
-function loadGlbFile(file) {
-  if (!file) return;
-  const lower = (file.name || '').toLowerCase();
-  if (!lower.endsWith('.glb') && !lower.endsWith('.gltf')) {
-    showToast('Pilih file berformat .glb atau .gltf', 'error');
-    return;
+function stripModelExtension(fileName) {
+  return String(fileName || '')
+    .replace(/\.(glb|gltf|bbmodel)$/i, '')
+    .trim() || 'Model';
+}
+
+function getUniqueModelName(baseName) {
+  const cleanBase = (baseName || 'Model').trim() || 'Model';
+  const existing = new Set(state.models.map((m) => m.name.toLowerCase()));
+  if (!existing.has(cleanBase.toLowerCase())) return cleanBase;
+  let n = 2;
+  while (existing.has(`${cleanBase} ${n}`.toLowerCase())) {
+    n += 1;
+  }
+  return `${cleanBase} ${n}`;
+}
+
+function getModelEntryByWrapper(obj) {
+  if (!obj) return null;
+  return state.models.find((m) => m.wrapper === obj) || null;
+}
+
+function getModelEntryForObject(obj) {
+  let curr = obj;
+  while (curr && curr !== modelsGroup && curr !== scene) {
+    const match = getModelEntryByWrapper(curr);
+    if (match) return match;
+    curr = curr.parent;
+  }
+  return null;
+}
+
+function isObjectInside(obj, ancestor) {
+  let curr = obj;
+  while (curr) {
+    if (curr === ancestor) return true;
+    curr = curr.parent;
+  }
+  return false;
+}
+
+function recomputeSceneMetrics() {
+  let totalObjects = 0;
+  let totalMeshes = 0;
+  let totalTris = 0;
+  const allTex = new Set();
+
+  for (const m of state.models) {
+    totalObjects += m.stats.objects;
+    totalMeshes += m.stats.meshes;
+    totalTris += m.stats.triangles;
+    m.textureUuids.forEach((id) => allTex.add(id));
   }
 
-  setLoading(true, `Memuat ${file.name}...`);
-
-  const reader = new FileReader();
-  reader.onerror = () => {
-    setLoading(false);
-    showToast('Gagal membaca file dari perangkat', 'error');
+  const count = state.models.length;
+  state.modelRoot = count > 0 ? modelsGroup : null;
+  state.modelStats = {
+    objects: totalObjects,
+    meshes: totalMeshes,
+    triangles: totalTris,
+    textures: allTex.size,
   };
 
-  reader.onload = (ev) => {
-    const buffer = ev.target?.result;
-    if (!(buffer instanceof ArrayBuffer)) {
-      setLoading(false);
-      showToast('Data file tidak valid', 'error');
-      return;
-    }
+  if (count === 0) {
+    state.currentFileName = '';
+    el.viewportEmpty.hidden = false;
+    el.hierarchySearchWrap.hidden = true;
+    el.hierarchySearch.value = '';
+    state.searchQuery = '';
+    el.statusFilename.textContent = 'Tidak ada file';
+    el.statusFilename.title = '';
+    el.statusDot.className = 'status-dot';
+    el.statusMetaSep.hidden = true;
+    el.statusMeta.hidden = true;
+    el.statusMeta.textContent = '';
+    el.hierarchyCount.textContent = '0';
+  } else if (count === 1) {
+    const single = state.models[0];
+    state.currentFileName = single.fileName;
+    el.viewportEmpty.hidden = true;
+    el.hierarchySearchWrap.hidden = totalObjects < 6;
+    el.statusFilename.textContent = single.name;
+    el.statusFilename.title = single.fileName;
+    el.statusDot.className = 'status-dot is-loaded';
+    el.statusMetaSep.hidden = false;
+    el.statusMeta.hidden = false;
+    el.statusMeta.textContent = `${totalMeshes} mesh • ${fmtCompactInt(totalTris)} tris • ${allTex.size} tekstur`;
+    el.hierarchyCount.textContent = String(totalObjects);
+  } else {
+    state.currentFileName = `${count} model`;
+    el.viewportEmpty.hidden = true;
+    el.hierarchySearchWrap.hidden = totalObjects < 6;
+    el.statusFilename.textContent = `${count} model`;
+    el.statusFilename.title = state.models.map((m) => m.name).join(', ');
+    el.statusDot.className = 'status-dot is-loaded';
+    el.statusMetaSep.hidden = false;
+    el.statusMeta.hidden = false;
+    el.statusMeta.textContent = `${totalMeshes} mesh • ${fmtCompactInt(totalTris)} tris • ${allTex.size} tekstur`;
+    el.hierarchyCount.textContent = String(totalObjects);
+  }
+}
 
+function resetSceneBoundsToDefault() {
+  state.modelCenter.set(0, 0.5, 0);
+  state.modelRadius = 2.0;
+  state.modelMaxDim = 3.0;
+  state.modelBox.set(new THREE.Vector3(-1.5, 0, -1.5), new THREE.Vector3(1.5, 2, 1.5));
+  state.gridSize = 16;
+  state.homeCameraPos.copy(DEFAULT_CAM_POS);
+  state.homeTarget.copy(DEFAULT_TARGET);
+  rebuildGrid(16, state.modelMaxDim);
+  gridGroup.visible = state.gridVisible;
+  updateCameraClipPlanes(state.modelMaxDim, DEFAULT_CAM_POS.distanceTo(DEFAULT_TARGET), state.gridSize);
+  updateSunAndShadowBounds();
+  updatePointLightShadows();
+  syncRenderQualityForMode();
+}
+
+function readFileAsArrayBuffer(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Gagal membaca file dari perangkat'));
+    reader.onload = (ev) => {
+      const buf = ev.target?.result;
+      if (buf instanceof ArrayBuffer) resolve(buf);
+      else reject(new Error('Data file tidak valid'));
+    };
+    reader.readAsArrayBuffer(file);
+  });
+}
+
+function readFileAsText(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Gagal membaca file dari perangkat'));
+    reader.onload = (ev) => {
+      const text = ev.target?.result;
+      if (typeof text === 'string' && text.trim()) resolve(text);
+      else reject(new Error('File .bbmodel kosong atau tidak valid'));
+    };
+    reader.readAsText(file);
+  });
+}
+
+function parseGltfBuffer(buffer) {
+  return new Promise((resolve, reject) => {
     gltfLoader.parse(
       buffer,
       '',
-      (gltf) => {
-        try {
-          applyLoadedModel(gltf, file.name);
-        } catch (err) {
-          console.error(err);
-          showToast('Gagal memproses model 3D', 'error');
-        } finally {
-          setLoading(false);
-        }
-      },
-      (err) => {
-        console.error(err);
-        setLoading(false);
-        showToast('Format GLB tidak valid atau rusak', 'error');
-      }
+      (gltf) => resolve(gltf),
+      (err) => reject(err || new Error('Format GLB tidak valid atau rusak')),
     );
-  };
+  });
+}
 
-  reader.readAsArrayBuffer(file);
+let isImportingModels = false;
+async function loadModelFiles(fileList) {
+  const files = Array.from(fileList || []).filter(Boolean);
+  if (files.length === 0 || isImportingModels) return;
+
+  const supported = [];
+  let unsupportedCount = 0;
+  for (const file of files) {
+    const lower = (file.name || '').toLowerCase();
+    if (lower.endsWith('.glb') || lower.endsWith('.gltf') || lower.endsWith('.bbmodel')) {
+      supported.push(file);
+    } else {
+      unsupportedCount += 1;
+    }
+  }
+
+  if (supported.length === 0) {
+    showToast('Pilih file berformat .glb, .gltf, atau .bbmodel', 'error');
+    return;
+  }
+
+  const hadExistingModels = state.models.length > 0;
+  isImportingModels = true;
+  let loadedCount = 0;
+  const warnings = [];
+  const errors = [];
+
+  try {
+    for (let i = 0; i < supported.length; i++) {
+      const file = supported[i];
+      const lower = (file.name || '').toLowerCase();
+      setLoading(
+        true,
+        supported.length > 1
+          ? `Memuat (${i + 1}/${supported.length}) ${file.name}...`
+          : `Memuat ${file.name}...`,
+      );
+      try {
+        if (lower.endsWith('.bbmodel')) {
+          const text = await readFileAsText(file);
+          const result = await parseBbmodel(text, file.name);
+          applyLoadedModel(result, file.name, { deferFrame: true, silentSuccess: true });
+          loadedCount += 1;
+          if (result.warnings?.length) warnings.push(...result.warnings);
+        } else {
+          const buffer = await readFileAsArrayBuffer(file);
+          const gltf = await parseGltfBuffer(buffer);
+          applyLoadedModel(gltf, file.name, { deferFrame: true, silentSuccess: true });
+          loadedCount += 1;
+        }
+      } catch (err) {
+        console.error(err);
+        errors.push(`${file.name}: ${err?.message || 'format tidak valid'}`);
+      }
+    }
+
+    if (loadedCount > 0 && state.modelRoot) {
+      applyMaterialFlags();
+      frameObject(modelsGroup, hadExistingModels);
+      if (lightingState.shadows.enabled && shouldUseFullQuality()) {
+        renderer.shadowMap.needsUpdate = true;
+      }
+      renderHierarchy();
+      syncTransformAttachment();
+    }
+  } finally {
+    isImportingModels = false;
+    setLoading(false);
+  }
+
+  if (unsupportedCount > 0) {
+    errors.push(`${unsupportedCount} file tidak didukung dilewati.`);
+  }
+  if (errors.length > 0) {
+    showToast(errors[0], 'error');
+  } else if (warnings.length > 0) {
+    showToast(warnings.join(' '), 'error');
+  } else if (loadedCount === 1) {
+    const last = state.models[state.models.length - 1];
+    showToast(`Model ditambahkan: ${last?.name || supported[0].name}`, 'ok');
+  } else if (loadedCount > 1) {
+    showToast(`${loadedCount} model ditambahkan`, 'ok');
+  }
 }
 
 function handleSelectedModelFile(file) {
-  if (!file) return;
-  const lower = (file.name || '').toLowerCase();
-  if (lower.endsWith('.bbmodel')) {
-    loadBbmodelFile(file);
-  } else if (lower.endsWith('.glb') || lower.endsWith('.gltf')) {
-    loadGlbFile(file);
-  } else {
-    showToast('Pilih file berformat .glb, .gltf, atau .bbmodel', 'error');
-  }
-}
-
-function loadBbmodelFile(file) {
-  if (!file) return;
-  setLoading(true, `Memuat ${file.name}...`);
-
-  const reader = new FileReader();
-  reader.onerror = () => {
-    setLoading(false);
-    showToast('Gagal membaca file dari perangkat', 'error');
-  };
-
-  reader.onload = async (ev) => {
-    const text = ev.target?.result;
-    if (typeof text !== 'string' || !text.trim()) {
-      setLoading(false);
-      showToast('File .bbmodel kosong atau tidak valid', 'error');
-      return;
-    }
-
-    try {
-      const result = await parseBbmodel(text, file.name);
-      const hasWarnings = result.warnings.length > 0;
-      applyLoadedModel(result, file.name, { silentSuccess: hasWarnings });
-      if (hasWarnings) {
-        showToast(result.warnings.join(' '), 'error');
-      }
-    } catch (err) {
-      console.error(err);
-      showToast(err?.message || 'Format .bbmodel tidak valid atau rusak', 'error');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  reader.readAsText(file);
+  if (file) loadModelFiles([file]);
 }
 
 function applyLoadedModel(gltf, fileName, options = {}) {
-  // Dispose previous model
-  if (state.modelRoot) {
-    clearSelectionBox();
-    scene.remove(state.modelRoot);
-    disposeObjectResources(state.modelRoot);
-    state.modelRoot = null;
-  }
-  state.originalMaterials.clear();
-  state.nodeMap.clear();
-  state.expandedUuids.clear();
-  state.selectedUuid = null;
-
   const root = gltf.scene || gltf.scenes?.[0];
   if (!root) {
-    showToast('Model tidak berisi scene 3D', 'error');
-    return;
-  }
-  if (!root.name) {
-    root.name = fileName.replace(/\.(glb|gltf|bbmodel)$/i, '') || 'Root';
+    throw new Error('Model tidak berisi scene 3D');
   }
 
-  // Wrap inside a clean container so centering doesn't overwrite original child transforms
+  const hadExisting = state.models.length > 0;
+  const rawBaseName = stripModelExtension(fileName) || root.name || 'Model';
+  const uniqueName = getUniqueModelName(rawBaseName);
+  const modelId = `model-${state.nextModelIndex++}`;
+
+  // Wrap inside a clean container so centering offset lives on root, while wrapper transform is free
   const wrapper = new THREE.Group();
-  wrapper.name = root.name;
+  wrapper.name = uniqueName;
+  wrapper.userData.modelId = modelId;
+  root.userData.modelId = modelId;
   wrapper.add(root);
-  scene.add(wrapper);
 
-  // Measure and center horizontally at (0, 0), resting base on grid plane Y = 0
+  // Measure and center horizontally at local (0, 0), resting base on Y = 0
   wrapper.updateMatrixWorld(true);
   const rawBox = new THREE.Box3().setFromObject(wrapper);
+  let newSize = new THREE.Vector3(1, 1, 1);
   if (!rawBox.isEmpty()) {
     const center = rawBox.getCenter(new THREE.Vector3());
     root.position.x -= center.x;
     root.position.z -= center.z;
     root.position.y -= rawBox.min.y;
+    rawBox.getSize(newSize);
   }
+  wrapper.updateMatrixWorld(true);
+
+  // Place new models to the right (+X) of existing models so they never overlap
+  if (hadExisting) {
+    modelsGroup.updateMatrixWorld(true);
+    const existingBox = new THREE.Box3().setFromObject(modelsGroup);
+    if (!existingBox.isEmpty()) {
+      const gap = Math.max(0.5, Math.min(4.0, Math.max(newSize.x, newSize.z, 1) * 0.25));
+      wrapper.position.x = existingBox.max.x + gap + newSize.x * 0.5;
+    }
+  }
+
+  modelsGroup.add(wrapper);
   wrapper.updateMatrixWorld(true);
 
   const maxAniso = renderer.capabilities.getMaxAnisotropy();
   const textureUuids = new Set();
-  let totalObjects = 0;
+  let totalObjects = 1; // count wrapper as the model's root entry
   let totalMeshes = 0;
   let totalTris = 0;
 
+  state.nodeMap.set(wrapper.uuid, wrapper);
   root.traverse((child) => {
-    totalObjects += 1;
+    if (child !== root) {
+      totalObjects += 1;
+    } else if (root.isMesh || root.children.length === 0) {
+      totalObjects += 1;
+    }
     state.nodeMap.set(child.uuid, child);
 
     if (child.isMesh) {
@@ -1934,47 +2211,112 @@ function applyLoadedModel(gltf, fileName, options = {}) {
     }
   });
 
-  // Auto-expand root and first level for immediate scannability
-  state.expandedUuids.add(root.uuid);
-  for (const c of root.children) {
-    if (c.children.length > 0) state.expandedUuids.add(c.uuid);
+  // Auto-expand the new model row for quick scanning
+  state.expandedUuids.add(wrapper.uuid);
+  if (root.children.length > 0) {
+    state.expandedUuids.add(root.uuid);
   }
 
-  state.modelRoot = wrapper;
-  state.currentFileName = fileName;
-  state.modelStats = {
-    objects: totalObjects,
-    meshes: totalMeshes,
-    triangles: totalTris,
-    textures: textureUuids.size,
+  const entry = {
+    id: modelId,
+    name: uniqueName,
+    fileName,
+    wrapper,
+    root,
+    stats: {
+      objects: totalObjects,
+      meshes: totalMeshes,
+      triangles: totalTris,
+      textures: textureUuids.size,
+    },
+    textureUuids,
   };
+  state.models.push(entry);
 
-  applyMaterialFlags();
-  frameObject(wrapper, false);
-  if (lightingState.shadows.enabled) {
-    renderer.shadowMap.needsUpdate = true;
+  invalidateManualPreview();
+  recomputeSceneMetrics();
+
+  if (!options.deferFrame) {
+    applyMaterialFlags();
+    frameObject(modelsGroup, hadExisting);
+    if (lightingState.shadows.enabled && shouldUseFullQuality()) {
+      renderer.shadowMap.needsUpdate = true;
+    }
+    renderHierarchy();
+    syncTransformAttachment();
   }
-
-  // Update UI
-  el.viewportEmpty.hidden = true;
-  el.hierarchySearchWrap.hidden = totalObjects < 6;
-  el.hierarchySearch.value = '';
-  state.searchQuery = '';
-  el.statusFilename.textContent = fileName;
-  el.statusFilename.title = fileName;
-  el.statusDot.className = 'status-dot is-loaded';
-  el.statusMetaSep.hidden = false;
-  el.statusMeta.hidden = false;
-  el.statusMeta.textContent = `${totalMeshes} mesh • ${fmtCompactInt(totalTris)} tris • ${textureUuids.size} tekstur`;
-  el.hierarchyCount.textContent = String(totalObjects);
-
-  renderHierarchy();
-  renderInspector(null);
-  syncTransformAttachment();
 
   if (!options.silentSuccess) {
-    showToast(`Model dimuat: ${fileName}`, 'ok');
+    showToast(`Model ditambahkan: ${uniqueName}`, 'ok');
   }
+  return entry;
+}
+
+function deleteModelById(modelId) {
+  const idx = state.models.findIndex((m) => m.id === modelId);
+  if (idx === -1) return;
+  const entry = state.models[idx];
+
+  closeTreeContextMenu();
+  invalidateManualPreview();
+
+  const selObj = getSelectedSceneObject();
+  if (selObj && isObjectInside(selObj, entry.wrapper)) {
+    transformControls.detach();
+    state.selectedUuid = null;
+    clearSelectionBox();
+  }
+  if (activeDetailsObjUuid) {
+    const detObj = state.nodeMap.get(activeDetailsObjUuid);
+    if (!detObj || isObjectInside(detObj, entry.wrapper)) {
+      closeObjectDetailsDialog();
+    }
+  }
+
+  entry.wrapper.traverse((child) => {
+    state.nodeMap.delete(child.uuid);
+    state.expandedUuids.delete(child.uuid);
+    state.originalMaterials.delete(child.uuid);
+  });
+
+  modelsGroup.remove(entry.wrapper);
+  disposeObjectResources(entry.wrapper);
+  state.models.splice(idx, 1);
+
+  recomputeSceneMetrics();
+
+  if (state.models.length > 0) {
+    modelsGroup.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(modelsGroup);
+    if (!box.isEmpty()) {
+      const size = box.getSize(new THREE.Vector3());
+      const center = box.getCenter(new THREE.Vector3());
+      const maxDim = Math.max(size.x, size.y, size.z, 0.1);
+      const sphere = box.getBoundingSphere(new THREE.Sphere());
+      state.modelCenter.copy(center);
+      state.modelMaxDim = maxDim;
+      state.modelRadius = Math.max(sphere.radius, 0.1);
+      state.modelBox.copy(box);
+
+      const footprint = Math.max(size.x, size.z, maxDim * 0.8);
+      const gridSize = Math.max(4, Math.ceil((footprint * 2.6) / 2) * 2);
+      state.gridSize = gridSize;
+      rebuildGrid(gridSize, maxDim);
+      gridGroup.visible = state.gridVisible;
+
+      const camDist = camera.position.distanceTo(center);
+      updateCameraClipPlanes(maxDim, Math.max(camDist, sphere.radius * 2.5), state.gridSize);
+      updateSunAndShadowBounds();
+      updatePointLightShadows();
+      syncRenderQualityForMode();
+    }
+  } else {
+    resetSceneBoundsToDefault();
+  }
+
+  renderHierarchy();
+  syncTransformAttachment();
+  showToast(`Model dihapus: ${entry.name}`, 'ok');
 }
 
 // ---------- Hierarchy Panel ----------
@@ -2012,6 +2354,7 @@ const TREE_CONTEXT_MENU_ITEMS = [
 ];
 
 let activeDetailsObjUuid = null;
+let pendingDeleteModelId = null;
 
 function closeTreeContextMenu() {
   if (activeTreeMenuBtn) {
@@ -2022,6 +2365,23 @@ function closeTreeContextMenu() {
   if (el.treeContextMenu) {
     el.treeContextMenu.hidden = true;
     el.treeContextMenu.replaceChildren();
+  }
+}
+
+function openDeleteConfirmDialog(modelEntry) {
+  if (!modelEntry || !el.deleteConfirmOverlay) return;
+  closeTreeContextMenu();
+  pendingDeleteModelId = modelEntry.id;
+  if (el.deleteConfirmMsg) {
+    el.deleteConfirmMsg.textContent = `Hapus model "${modelEntry.name}" beserta semua turunannya dari adegan?`;
+  }
+  el.deleteConfirmOverlay.hidden = false;
+}
+
+function closeDeleteConfirmDialog() {
+  pendingDeleteModelId = null;
+  if (el.deleteConfirmOverlay) {
+    el.deleteConfirmOverlay.hidden = true;
   }
 }
 
@@ -2036,12 +2396,24 @@ function openTreeContextMenu(obj, anchorBtn) {
   closeTreeContextMenu();
   el.treeContextMenu.replaceChildren();
 
-  for (const item of TREE_CONTEXT_MENU_ITEMS) {
+  const items = [...TREE_CONTEXT_MENU_ITEMS];
+  const modelEntry = getModelEntryByWrapper(obj);
+  if (modelEntry) {
+    items.push({
+      id: 'delete',
+      label: 'Hapus',
+      danger: true,
+      action: () => openDeleteConfirmDialog(modelEntry),
+    });
+  }
+
+  for (const item of items) {
     const menuBtn = document.createElement('button');
     menuBtn.type = 'button';
     menuBtn.role = 'menuitem';
     menuBtn.textContent = item.label;
     menuBtn.dataset.action = item.id;
+    if (item.danger) menuBtn.classList.add('is-danger');
     if (item.disabled) menuBtn.disabled = true;
     menuBtn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -2081,7 +2453,7 @@ function openTreeContextMenu(obj, anchorBtn) {
 
 function closeObjectDetailsDialog() {
   activeDetailsObjUuid = null;
-  inspectorPosRefs = null;
+  inspectorTransformRefs = null;
   if (el.objectDetailsOverlay) {
     el.objectDetailsOverlay.hidden = true;
   }
@@ -2095,11 +2467,18 @@ function openObjectDetailsDialog(obj) {
   el.objectDetailsOverlay.hidden = false;
 }
 
+function getDisplayedChildrenForNode(obj, modelEntry) {
+  if (modelEntry && obj === modelEntry.wrapper) {
+    return modelEntry.root.isMesh ? [modelEntry.root] : (modelEntry.root.children || []);
+  }
+  return obj.children || [];
+}
+
 function renderHierarchy() {
   closeTreeContextMenu();
   el.hierarchyList.replaceChildren();
 
-  if (!state.modelRoot || state.modelRoot.children.length === 0) {
+  if (!state.models || state.models.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'empty-state';
     empty.innerHTML = `
@@ -2108,24 +2487,23 @@ function renderHierarchy() {
         <path d="M12 12l8-4.5M12 12v9M12 12L4 7.5" fill="none" stroke="currentColor" stroke-width="1.3" opacity="0.6" />
       </svg>
       <p class="empty-title">Belum ada model</p>
-      <p class="empty-sub">Import file .GLB lewat menu File &gt; Import GLB</p>
+      <p class="empty-sub">Import file .GLB atau .BBModel lewat menu Import</p>
     `;
     el.hierarchyList.appendChild(empty);
     return;
   }
 
-  const root = state.modelRoot.children[0];
   const query = state.searchQuery.trim().toLowerCase();
   const frag = document.createDocumentFragment();
 
-  const matchesQuery = (obj) => {
+  const matchesQuery = (obj, modelEntry) => {
     if (!query) return true;
     if (getObjectDisplayName(obj).toLowerCase().includes(query)) return true;
-    return obj.children.some(matchesQuery);
+    return getDisplayedChildrenForNode(obj, modelEntry).some((child) => matchesQuery(child, modelEntry));
   };
 
-  function appendNode(obj, depth) {
-    if (!matchesQuery(obj)) return;
+  function appendNode(obj, depth, modelEntry) {
+    if (!matchesQuery(obj, modelEntry)) return;
 
     const row = document.createElement('div');
     row.className = 'tree-row';
@@ -2135,7 +2513,8 @@ function renderHierarchy() {
     row.setAttribute('role', 'treeitem');
     row.setAttribute('aria-selected', String(obj.uuid === state.selectedUuid));
 
-    const hasChildren = obj.children && obj.children.length > 0;
+    const displayedChildren = getDisplayedChildrenForNode(obj, modelEntry);
+    const hasChildren = displayedChildren.length > 0;
     const isExpanded = Boolean(query) || state.expandedUuids.has(obj.uuid);
 
     const caret = document.createElement('button');
@@ -2194,13 +2573,15 @@ function renderHierarchy() {
     frag.appendChild(row);
 
     if (hasChildren && isExpanded) {
-      for (const child of obj.children) {
-        appendNode(child, depth + 1);
+      for (const child of displayedChildren) {
+        appendNode(child, depth + 1, modelEntry);
       }
     }
   }
 
-  appendNode(root, 0);
+  for (const modelEntry of state.models) {
+    appendNode(modelEntry.wrapper, 0, modelEntry);
+  }
   el.hierarchyList.appendChild(frag);
 }
 
@@ -2269,7 +2650,7 @@ function makeCard(titleText) {
 }
 
 function renderObjectDetails(obj) {
-  inspectorPosRefs = null;
+  inspectorTransformRefs = null;
   if (!el.objectDetailsBody) return;
   el.objectDetailsBody.replaceChildren();
 
@@ -2278,7 +2659,9 @@ function renderObjectDetails(obj) {
     return;
   }
 
-  const isModelRoot = Boolean(state.modelRoot && obj === state.modelRoot.children[0]);
+  const modelEntry = getModelEntryByWrapper(obj);
+  const owningModel = modelEntry || getModelEntryForObject(obj);
+  const isModelRoot = Boolean(modelEntry);
   const typeLabel = isModelRoot ? 'Model' : getObjectTypeLabel(obj);
   if (el.objectDetailsTypeBadge) {
     el.objectDetailsTypeBadge.textContent = typeLabel;
@@ -2288,10 +2671,10 @@ function renderObjectDetails(obj) {
   if (isModelRoot) {
     const summary = makeCard('RINGKASAN MODEL');
     summary.body.append(
-      makeKvRow('Objek', fmtInt(state.modelStats.objects)),
-      makeKvRow('Mesh', fmtInt(state.modelStats.meshes)),
-      makeKvRow('Total Segitiga', fmtInt(state.modelStats.triangles), true),
-      makeKvRow('Tekstur Unik', fmtInt(state.modelStats.textures)),
+      makeKvRow('Objek', fmtInt(modelEntry.stats.objects)),
+      makeKvRow('Mesh', fmtInt(modelEntry.stats.meshes)),
+      makeKvRow('Total Segitiga', fmtInt(modelEntry.stats.triangles), true),
+      makeKvRow('Tekstur Unik', fmtInt(modelEntry.stats.textures)),
     );
     el.objectDetailsBody.appendChild(summary.card);
   }
@@ -2305,8 +2688,10 @@ function renderObjectDetails(obj) {
 
   const chain = [];
   let p = obj.parent;
-  while (p && p !== state.modelRoot && p !== scene) {
-    chain.unshift(getObjectDisplayName(p));
+  while (p && p !== modelsGroup && p !== scene) {
+    if (!owningModel || p !== owningModel.root) {
+      chain.unshift(getObjectDisplayName(p));
+    }
     p = p.parent;
   }
   if (chain.length > 0) {
@@ -2325,17 +2710,15 @@ function renderObjectDetails(obj) {
   const rz = THREE.MathUtils.radToDeg(obj.rotation.z);
 
   const posRow = makeVec3Row('Posisi', worldPos.x, worldPos.y, worldPos.z, 3);
+  const rotRow = makeVec3Row('Rotasi', rx, ry, rz, 1);
+  const scaleRow = makeVec3Row('Skala', obj.scale.x, obj.scale.y, obj.scale.z, 2);
+
   const posVals = posRow.querySelectorAll('.axis-val');
-  if (posVals.length === 3) {
-    inspectorPosRefs = { x: posVals[0], y: posVals[1], z: posVals[2] };
-  }
+  const rotVals = rotRow.querySelectorAll('.axis-val');
+  const scaleVals = scaleRow.querySelectorAll('.axis-val');
 
   const txCard = makeCard('TRANSFORM');
-  txCard.body.append(
-    posRow,
-    makeVec3Row('Rotasi', rx, ry, rz, 1),
-    makeVec3Row('Skala', obj.scale.x, obj.scale.y, obj.scale.z, 2),
-  );
+  txCard.body.append(posRow, rotRow, scaleRow);
   el.objectDetailsBody.appendChild(txCard.card);
 
   const stats = obj.isMesh
@@ -2350,12 +2733,22 @@ function renderObjectDetails(obj) {
     geoCard.body.append(makeKvRow('Mesh Anak', fmtInt(stats.meshCount)));
   }
 
+  let sizeValEl = null;
   const bbox = new THREE.Box3().setFromObject(obj);
   if (!bbox.isEmpty()) {
     const sz = bbox.getSize(new THREE.Vector3());
-    geoCard.body.append(makeKvRow('Ukuran (m)', `${fmtNum(sz.x, 2)} × ${fmtNum(sz.y, 2)} × ${fmtNum(sz.z, 2)}`));
+    const sizeRow = makeKvRow('Ukuran (m)', `${fmtNum(sz.x, 2)} × ${fmtNum(sz.y, 2)} × ${fmtNum(sz.z, 2)}`);
+    sizeValEl = sizeRow.querySelector('.kv-value');
+    geoCard.body.append(sizeRow);
   }
   el.objectDetailsBody.appendChild(geoCard.card);
+
+  inspectorTransformRefs = {
+    pos: posVals.length === 3 ? { x: posVals[0], y: posVals[1], z: posVals[2] } : null,
+    rot: rotVals.length === 3 ? { x: rotVals[0], y: rotVals[1], z: rotVals[2] } : null,
+    scale: scaleVals.length === 3 ? { x: scaleVals[0], y: scaleVals[1], z: scaleVals[2] } : null,
+    size: sizeValEl,
+  };
 
   const matSet = new Set();
   if (obj.isMesh) {
@@ -2418,7 +2811,7 @@ function renderObjectDetails(obj) {
 
 function renderInspector(obj) {
   if (!el.objectDetailsOverlay || el.objectDetailsOverlay.hidden) {
-    inspectorPosRefs = null;
+    inspectorTransformRefs = null;
     return;
   }
   if (!obj) {
@@ -2640,8 +3033,8 @@ el.actionResetMenu.addEventListener('click', () => {
 el.btnResetCamera.addEventListener('click', resetCamera);
 
 el.fileInput.addEventListener('change', (e) => {
-  const file = e.target.files?.[0];
-  if (file) handleSelectedModelFile(file);
+  const files = e.target.files;
+  if (files && files.length > 0) loadModelFiles(files);
 });
 
 el.toggleGrid.addEventListener('click', () => {
@@ -2728,13 +3121,26 @@ el.objectDetailsOverlay?.addEventListener('click', (e) => {
   }
 });
 
-el.toolMove?.addEventListener('click', () => {
-  invalidateManualPreview();
-  state.moveToolEnabled = !state.moveToolEnabled;
-  el.toolMove.classList.toggle('is-active', state.moveToolEnabled);
-  el.toolMove.setAttribute('aria-pressed', String(state.moveToolEnabled));
-  syncTransformAttachment();
+el.deleteCancelBtn?.addEventListener('click', () => {
+  closeDeleteConfirmDialog();
 });
+
+el.deleteConfirmBtn?.addEventListener('click', () => {
+  const targetId = pendingDeleteModelId;
+  closeDeleteConfirmDialog();
+  if (targetId) deleteModelById(targetId);
+});
+
+el.deleteConfirmOverlay?.addEventListener('click', (e) => {
+  if (e.target === el.deleteConfirmOverlay) {
+    closeDeleteConfirmDialog();
+  }
+});
+
+el.toolMove?.addEventListener('click', () => setActiveTool('move'));
+el.toolRotate?.addEventListener('click', () => setActiveTool('rotate'));
+el.toolScale?.addEventListener('click', () => setActiveTool('scale'));
+syncToolButtons();
 
 // Lighting Controls Wiring
 el.presetButtons.forEach((btn) => {
@@ -2918,6 +3324,7 @@ window.addEventListener('keydown', (e) => {
     el.toggleWireframe.click();
   } else if (e.key === 'Escape') {
     closeTreeContextMenu();
+    closeDeleteConfirmDialog();
     closeObjectDetailsDialog();
     if (el.updateDialogOverlay && !el.updateDialogOverlay.hidden) {
       closeUpdateDialog();
@@ -2957,7 +3364,11 @@ function closeRenderDialog() {
 }
 
 function buildRenderFileName(width, height) {
-  const baseRaw = (state.currentFileName || 'model').replace(/\.(glb|gltf)$/i, '');
+  const baseRaw = state.models.length === 1
+    ? state.models[0].name
+    : state.models.length > 1
+      ? 'scene'
+      : 'model';
   const baseClean = baseRaw.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 32) || 'model';
   const now = new Date();
   const pad = (n) => String(n).padStart(2, '0');
@@ -2983,6 +3394,8 @@ function renderSceneToPng(width, height, bgMode) {
   const prevAutoClear = renderer.autoClear;
   const prevShadowAutoUpdate = renderer.shadowMap.autoUpdate;
   const prevGridVisible = gridGroup.visible;
+  const prevAxisXVisible = axisLineX ? axisLineX.visible : true;
+  const prevAxisZVisible = axisLineZ ? axisLineZ.visible : true;
   const prevTransformVisible = transformHelper.visible;
   const prevMarkerVisibility = lightingState.pointLights.map((item) => item.marker.visible);
 
@@ -2993,8 +3406,10 @@ function renderSceneToPng(width, height, bgMode) {
     syncRenderQualityForMode();
     setReflectionTargetSize(width, height);
 
-    // Sembunyikan grid, sumbu (di dalam gridGroup), TransformControls, dan penanda lampu
-    gridGroup.visible = false;
+    // Biarkan grid tetap terlihat di atas pantulan; sembunyikan sumbu, TransformControls, dan penanda lampu
+    gridGroup.visible = prevGridVisible;
+    if (axisLineX) axisLineX.visible = false;
+    if (axisLineZ) axisLineZ.visible = false;
     transformHelper.visible = false;
     for (let i = 0; i < lightingState.pointLights.length; i++) {
       lightingState.pointLights[i].marker.visible = false;
@@ -3027,6 +3442,8 @@ function renderSceneToPng(width, height, bgMode) {
   } finally {
     previewState.forceFullPass = false;
     gridGroup.visible = prevGridVisible;
+    if (axisLineX) axisLineX.visible = prevAxisXVisible;
+    if (axisLineZ) axisLineZ.visible = prevAxisZVisible;
     transformHelper.visible = prevTransformVisible;
     for (let i = 0; i < lightingState.pointLights.length; i++) {
       lightingState.pointLights[i].marker.visible = prevMarkerVisibility[i];
@@ -3427,8 +3844,8 @@ el.viewportWrap.addEventListener('drop', (e) => {
   e.preventDefault();
   dragDepth = 0;
   el.dropOverlay.hidden = true;
-  const file = e.dataTransfer?.files?.[0];
-  if (file) handleSelectedModelFile(file);
+  const files = e.dataTransfer?.files;
+  if (files && files.length > 0) loadModelFiles(files);
 });
 
 // ---------- Mini Orientation Gizmo Renderer ----------

@@ -1013,3 +1013,31 @@ details.panel-btn {
 .details-dialog-body .tex-tag.is-none {
   color: #9ca3af;
 }
+
+/* ===== Hapus Model & Konfirmasi ===== */
+.tree-context-menu button.is-danger {
+  color: #f87171;
+}
+
+.tree-context-menu button.is-danger:hover,
+.tree-context-menu button.is-danger:active {
+  background: rgba(248, 113, 113, 0.16);
+  color: #fca5a5;
+}
+
+.delete-confirm-msg {
+  font-size: 12px;
+  line-height: 1.45;
+  color: #ccc;
+  word-break: break-word;
+}
+
+.render-btn.is-danger {
+  background: #991b1b;
+  color: #fee2e2;
+}
+
+.render-btn.is-danger:hover {
+  background: #b91c1c;
+  color: #fff;
+}
